@@ -1343,13 +1343,15 @@ mod tests {
             .insert("demo".into(), app.games[0].record.clone());
         app.act(Action::Clear);
         assert_eq!(app.order, vec![0, 1]);
-        let mut child = Command::new("where.exe")
-            .arg("where.exe")
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .arg("--list")
             .stdout(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        child.wait().unwrap();
-        let start = Instant::now() - Duration::from_secs(67);
+        assert!(child.wait().unwrap().success());
+        let lifetime = platform::lifetime(&child).expect("Windows process timestamps");
+        // Simulate a UI that only notices the exit after a long delay.
+        let start = Instant::now() - Duration::from_secs(lifetime + 67);
         app.sessions.insert(
             "demo".into(),
             Session {
@@ -1368,7 +1370,8 @@ mod tests {
         assert!(app.sessions.is_empty());
         let cfg = Config::load(&tmp).unwrap();
         let history = &cfg.records["demo"];
-        assert!(history.seconds >= 67 && history.seconds < 72 && history.last > 0);
+        assert_eq!(history.seconds, 67 + lifetime);
+        assert!(history.last > 0);
         assert_eq!(history.sessions, 1);
         std::fs::remove_file(tmp).unwrap();
     }

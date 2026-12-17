@@ -131,6 +131,9 @@ fn self_contained_desktop() {
         let mut pid = 0;
         GetWindowThreadProcessId(window, &mut pid);
         assert_eq!(pid, child.id());
+        let mut title = [0u16; 64];
+        let len = GetWindowTextW(window, title.as_mut_ptr(), 64);
+        assert_eq!(String::from_utf16_lossy(&title[..len as usize]), "Orbit");
         let mut rect = RECT::default();
         GetClientRect(window, &mut rect);
         let scale = (GetDpiForWindow(window) as f32 / 96.)
@@ -162,7 +165,7 @@ fn self_contained_desktop() {
         let edit = |row: f32, value: &str| {
             PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
             wait(250);
-            let top = 205.0_f32.min(rect.bottom as f32 / scale - 453.);
+            let top = 205.0_f32.min(rect.bottom as f32 / scale - 417.);
             click(155., top + row);
             wait(250);
             let class: Vec<_> = "EDIT".encode_utf16().chain([0]).collect();
@@ -177,8 +180,8 @@ fn self_contained_desktop() {
             PostMessageW(input, WM_KEYDOWN, 13, 0);
             wait(200);
         };
-        edit(148., "New title");
-        edit(184., "1:05");
+        edit(112., "New title");
+        edit(148., "1:05");
         let icon = dir.join("Art fixture.ico");
         fs::write(
             &icon,
@@ -190,7 +193,7 @@ fn self_contained_desktop() {
         // Open artwork from the grid menu, then choose an icon.
         PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
         wait(250);
-        click(155., 205.0_f32.min(2. * cy - 453.) + 265.);
+        click(155., 205.0_f32.min(2. * cy - 417.) + 229.);
         wait(250);
         click(cx + 270., cy + 172.);
         if !choose_fixture(window, pid, &icon) {
@@ -201,11 +204,14 @@ fn self_contained_desktop() {
         wait(400);
         click(cx + 315., cy - 213.);
         wait(250);
-        // Open the focused game and use its Artwork button for the capsule.
+        // Open the focused game's ellipsis menu and choose Custom artwork.
         click(64., 205.);
         wait(250);
         let height = 2. * cy - 78.;
-        click(320., 124. + (height * 0.52).min(height - 275.));
+        let action_y = 100. + (height * 0.52).min(height - 275.);
+        click(2. * cx - 57., action_y + 24.);
+        wait(250);
+        click(2. * cx - 220., (action_y + 51.).min(2. * cy - 417.) + 229.);
         wait(250);
         click(cx - 275., cy + 212.);
         if !choose_fixture(window, pid, &icon) {
@@ -221,11 +227,24 @@ fn self_contained_desktop() {
             panic!("Could not use the banner picker");
         }
         wait(400);
-        PostMessageW(window, WM_KEYDOWN, 27, 0);
-        wait(250);
-        click(rect.right as f32 / scale - 160., 39.);
+        // Browser Back dismisses the artwork layer. Mouse Back returns to Grid.
+        PostMessageW(window, WM_APPCOMMAND, window as usize, 1 << 16);
+        wait(300);
+        PostMessageW(window, WM_XBUTTONDOWN, 1 << 16, 0);
+        PostMessageW(window, WM_XBUTTONUP, 1 << 16, 0);
+        wait(450);
+        let w = 2. * cx;
+        PostMessageW(window, WM_LBUTTONDOWN, 0, pos(w - 445., 119.));
+        PostMessageW(window, WM_MOUSEMOVE, 1, pos(w - 396., 119.));
+        PostMessageW(window, WM_LBUTTONUP, 0, pos(w - 396., 119.));
+        wait(240);
+        click(w - 175., 119.);
+        wait(240);
+        click(w - 175., 284.);
+        wait(240);
+        click(w - 160., 39.);
         wait(420);
-        edit(220., "8");
+        edit(184., "8");
         PostMessageW(window, WM_KEYDOWN, 13, 0);
         wait(3650);
         PostMessageW(window, WM_CLOSE, 0, 0);
@@ -243,9 +262,19 @@ fn self_contained_desktop() {
     }
     let state = fs::read_to_string(path).unwrap();
     assert!(
-        state.contains("prefs\t0\toffline\t1\t0"),
-        "Grid to List click was not saved"
+        state.contains("prefs\t0\toffline\t1\t3"),
+        "Back, Sort or List click was not saved"
     );
+    let zoom = state
+        .split("zoom=")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .parse::<i32>()
+        .unwrap();
+    assert!((36..=42).contains(&zoom), "Grid slider ended at {zoom}");
     let row = state
         .lines()
         .find(|l| l.starts_with("game\t"))

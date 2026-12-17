@@ -106,16 +106,18 @@ impl Ui<'_> {
                 let base = y + 3 * (th + gap) + gap;
                 let bounds = r(x, base, w, rh * 3);
                 self.group(bounds);
-                self.segments(
-                    r(x, base, w, rh),
-                    "Cover size",
-                    &[("Small", Size(1)), ("Medium", Size(0)), ("Large", Size(2))],
-                    Size(app.cfg.cover_size),
+                c.label(
+                    r(x + 20, base, w - 364, rh),
+                    "Grid cover size",
+                    16,
+                    t.fg,
+                    true,
                 );
+                self.zoom_slider(app, r(x + w - 307, base + (rh - 36) / 2, 287, 36));
                 self.switch(
                     r(x, base + rh, w, rh),
                     "Reduce motion",
-                    "Turn off the card lift and sliding selection.",
+                    "Turn off tilt, sliding highlights and page transitions.",
                     Pref::Motion,
                     app.cfg.reduce_motion,
                 );
@@ -129,8 +131,8 @@ impl Ui<'_> {
             }
             Tab::Library => {
                 let space = 16;
-                let rh = ((h - space) / 7).clamp(50, 95);
-                self.group(r(x, y, w, 4 * rh));
+                let rh = ((h - space) / 6).clamp(55, 108);
+                self.group(r(x, y, w, 3 * rh));
                 self.segments(
                     r(x, y, w, rh),
                     "Layout",
@@ -150,19 +152,12 @@ impl Ui<'_> {
                 );
                 self.switch(
                     r(x, y + rh * 2, w, rh),
-                    "Favorites first",
-                    "Keep starred games at the top of each view.",
-                    Pref::Favorites,
-                    app.cfg.favorites_first,
-                );
-                self.switch(
-                    r(x, y + rh * 3, w, rh),
                     "Show playtime",
                     "Show time played below each grid cover.",
                     Pref::Time,
                     !app.cfg.hide_time,
                 );
-                let y = y + 4 * rh + space;
+                let y = y + 3 * rh + space;
                 self.group(r(x, y, w, 3 * rh));
                 self.switch(
                     r(x, y, w, rh),
@@ -322,13 +317,13 @@ impl Ui<'_> {
                         0,
                         "\u{eb9f}",
                         "Custom artwork",
-                        "Right-click a game or use Artwork on its details page.",
+                        "Right-click a game or choose Custom artwork from its … menu.",
                     ),
                     (
                         1,
                         "\u{e721}",
                         "Fix a match",
-                        "Choose Match artwork by title to try another name.",
+                        "Reset all custom images to resume automatic matching.",
                     ),
                 ] {
                     let y = base + n * rh;

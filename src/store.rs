@@ -334,7 +334,12 @@ fn add_image(slot: &mut Option<PathBuf>, file: PathBuf, url: &str) {
 pub fn enrich(g: &Game, source: usize, dir: &Path, active: impl Fn() -> bool) -> Art {
     let mut art = g.art.clone();
     let name = title(g);
-    if source == 2 || name.is_empty() || !active() || fs::create_dir_all(dir).is_err() {
+    if source == 2
+        || g.record.custom_art()
+        || name.is_empty()
+        || !active()
+        || fs::create_dir_all(dir).is_err()
+    {
         return art;
     }
     let cover = dir.join("cover.jpg");

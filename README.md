@@ -14,7 +14,7 @@ Orbit detects Steam installations from their app manifests. For other games it l
 
 ## Artwork and privacy
 
-On first launch or after upgrading from 0.1, choose how to get artwork. Existing folders, favorites, custom covers, and play history are preserved. No game account, store client or developer key is needed for artwork.
+On first launch or after upgrading from 0.1, choose how to get artwork. Existing folders, custom covers and play history are preserved. No game account, store client or developer key is needed for artwork.
 
 | Source | What it does |
 | --- | --- |
@@ -22,13 +22,13 @@ On first launch or after upgrading from 0.1, choose how to get artwork. Existing
 | Lutris only | Looks up titles through Lutris and makes no Steam artwork requests. |
 | Offline | Disables all artwork requests. Shows generated tiles and any custom artwork you choose. |
 
-Orbit only reads local game images you select. To correct an online match, right-click a game, choose **Match artwork by title** and enter its catalog title. Leave the field blank to use the detected title. Changing the match preserves your custom artwork and launch target.
+Orbit only reads local game images you select. To correct an online match for a game without custom images, right-click the game, choose **Match artwork by title** and enter its catalog title. Leave the field blank to use the detected title. Changing the match preserves the launch target.
 
 Online lookups use a game title or Steam app ID. Orbit never sends launch paths, play history or account credentials. A title may come from the game folder name or executable filename. Matches must agree after punctuation and capitalization are normalized. Artwork availability varies by game and provider. Downloads are cached under `%LOCALAPPDATA%\OrbitLauncher\art\v2` for quick startup. Partially populated entries are retried after 24 hours. Back up `library.tsv` and the `custom` folder under `%LOCALAPPDATA%\OrbitLauncher` to keep preferences, play history and imported artwork.
 
 ### Custom artwork
 
-Right-click a game in Grid or List and choose **Custom artwork**, or click **Artwork** next to the star on the game details page. Select a preview or **Choose image** to open the Windows file picker.
+Choose **Custom artwork** from the right-click menu in Grid or List, or from **…** on the game details page. Select a preview or **Choose image** to open the Windows file picker.
 
 | Image | Where it appears | Suggested ratio |
 | --- | --- | --- |
@@ -38,22 +38,23 @@ Right-click a game in Grid or List and choose **Custom artwork**, or click **Art
 
 Orbit accepts PNG, JPEG, BMP, GIF, TIFF and ICO files up to 36 megapixels. Images are centered and cropped to fit. GIFs display as still images. Each selection saves immediately as a private copy in the `custom` folder. You can move the original. Click **Replace** to choose another image, or click the reset arrow to return just that slot to automatic artwork or a fallback.
 
-Custom artwork works offline and takes priority over downloads, including after rescanning or switching providers.
+Choosing even one custom image pauses all online artwork searches and missing-art notices for that game, including after a rescan or restart. Other slots can still use previously cached art. Reset the last custom image to resume matching with your selected provider. Offline mode always keeps online searches disabled.
 
 ## Using the library
 
-- **Grid** lifts a cover on hover. Click the play button to launch directly, or the cover to see details.
+- **Grid** lifts and tilts each cover toward the pointer. Drag the slider above the grid to resize covers from 60% to 160%. Click the percentage to return to 100%. Click the play button to launch directly, or the cover to see details.
 - **List** animates the selection between titles. The right panel shows a banner, playtime, last played and sessions, plus a description when available.
-- Click a star to favorite a game. The star above the library filters favorites. The sort button cycles through name, last played, playtime and sessions.
-- **Ctrl+K** focuses search. **F5** rescans. Arrow keys select a title, **Enter** launches the selection, and **Esc** backs out or clears search.
-- **Right-click** a game or use **…** on its details page for Play, favorites, edits, artwork, the launch target and the game folder. **F10** opens the menu for the selected game. Use the arrow keys and **Enter** to choose an action.
+- Click the current **sort order** in Grid or List and choose Name (A–Z), Last played, Playtime or Sessions. The menu marks your current selection.
+- **Ctrl+K** focuses search. **F5** rescans. Arrow keys select a title and **Enter** launches it.
+- Use the **mouse Back button**, **Alt+Left**, browser Back key or **Esc** to dismiss the topmost menu, exit Settings, or return to the grid with your search intact. Back again clears the search.
+- **Right-click** a game or use **…** on its details page for Play, edits, artwork, the launch target and the game folder. **F10** opens the menu for the selected game. Use the arrow keys and **Enter** to choose an action.
 - **Rename** or **F2** changes the display name used in search and sorting. The name on disk and online artwork lookup stay the same. Save a blank name to restore the detected name.
 - **Hide from library** puts unwanted games or utilities in **Settings → Hidden games**. Restore them there with their play history and artwork intact.
-- **Reset overrides** asks for confirmation, then restores the detected name, executable and automatic artwork. Favorites and play history are preserved.
+- **Reset overrides** asks for confirmation, then restores the detected name, executable and automatic artwork. Play history is preserved.
 
 ### Settings
 
-Changes save automatically. **Appearance** has nine theme previews, three grid cover sizes, reduced motion and simpler placeholder covers. **Library** controls the layout, sorting, favorites first, grid playtime, starting maximized, minimizing on launch and restoring Orbit when the last game exits. The other tabs manage game folders, artwork sources and hidden games.
+Orbit opens at up to 1860 × 1230 logical pixels, capped to the available desktop. Changes save automatically. **Appearance** has nine theme previews, a grid size slider and simpler placeholder covers. Turn on **Reduce motion** to skip hover tilt, the sliding selection and page transitions. **Library** controls the layout, sorting, grid playtime, starting maximized, minimizing on launch and restoring Orbit when the last game exits. The other tabs manage game folders, artwork sources and hidden games.
 
 ### Playtime
 

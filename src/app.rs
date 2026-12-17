@@ -6,12 +6,12 @@ use crate::{
     store, wide,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::{Child, Command},
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -29,7 +29,6 @@ pub enum Tab {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Pref {
-    Favorites,
     Motion,
     Time,
     Minimize,
@@ -54,14 +53,12 @@ pub enum Action {
     Prev,
     More,
     List(bool),
-    Starred,
     Search,
     Clear,
     Sort,
     Scan,
     Select(usize),
     Play(usize),
-    Star(usize),
     Options,
     Begin(Field),
     SaveEdit,
@@ -70,7 +67,8 @@ pub enum Action {
     Section(Tab),
     Toggle(Pref),
     SetSort(usize),
-    Size(usize),
+    Scale,
+    Zoom(i32),
     Hide(usize),
     OpenRoot(usize),
     Artwork,
@@ -92,7 +90,7 @@ pub enum Page {
 enum Event {
     Scanned(usize, Vec<Game>, usize, bool),
     Art(usize, String, Art),
-    Finished(usize, usize),
+    Finished(usize, Vec<String>),
 }
 
 #[derive(Default)]
@@ -151,7 +149,13 @@ pub struct App {
     pub highlight: Motion,
     pub cache: Cache,
     pub grid_focus: bool,
-    pub starred: bool,
+    pub sort_open: bool,
+    pub slider: Option<R>,
+    pub dragging: bool,
+    pub cards: Vec<(R, usize)>,
+    pub tilt: HashMap<usize, (Motion, Motion)>,
+    excluded: Arc<Mutex<HashSet<String>>>,
+    misses: Vec<String>,
     pub menu: Option<(i32, i32)>,
     pub targets: Vec<(R, usize)>,
     pub tab: Tab,
@@ -201,7 +205,13 @@ impl App {
             highlight: Motion::default(),
             cache: Cache::default(),
             grid_focus: false,
-            starred: false,
+            sort_open: false,
+            slider: None,
+            dragging: false,
+            cards: vec![],
+            tilt: HashMap::new(),
+            excluded: Arc::default(),
+            misses: vec![],
             menu: None,
             targets: vec![],
             tab: Tab::Appearance,
@@ -238,6 +248,10 @@ impl App {
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
         let version = self.generation.clone();
+        self.excluded = Arc::default();
+        let excluded = self.excluded.clone();
+        self.misses.clear();
+        self.report_misses();
         let id = version.fetch_add(1, Ordering::Relaxed) + 1;
         let hwnd = self.hwnd as usize;
         self.keep = self.games.get(self.selected).map(|g| g.key.clone());
@@ -264,7 +278,7 @@ impl App {
                     }
                     let dir = store::cache_dir(game, cfg.source);
                     game.art = store::cached(&dir);
-                    if store::needs_lookup(&dir, &game.art) {
+                    if !game.record.custom_art() && store::needs_lookup(&dir, &game.art) {
                         tasks.push((game.clone(), dir))
                     }
                 }
@@ -281,14 +295,22 @@ impl App {
                     windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
                 );
             }
-            let mut failed = 0;
+            let mut failed = vec![];
             for (game, dir) in tasks {
                 if !active() {
                     break;
                 }
-                let art = store::enrich(&game, cfg.source, &dir, active);
-                if art.hero.is_none() && art.cover.is_none() {
-                    failed += 1;
+                // A file picker can finish while this game is waiting on a provider.
+                let allowed = || active() && !excluded.lock().unwrap().contains(&game.key);
+                if !allowed() {
+                    continue;
+                }
+                let art = store::enrich(&game, cfg.source, &dir, allowed);
+                if !allowed() {
+                    continue;
+                }
+                if art.hero.is_none() && art.cover.is_none() && art.icon.is_none() {
+                    failed.push(game.key.clone());
                 }
                 send(Event::Art(id, game.key, art));
                 thread::sleep(Duration::from_millis(400));
@@ -322,6 +344,7 @@ impl App {
                         .position(|g| Some(&g.key) == self.keep.as_ref())
                         .unwrap_or(0);
                     self.lift.clear();
+                    self.tilt.clear();
                     self.cache.reset();
                     self.reorder();
                     if missing > 0 {
@@ -329,20 +352,54 @@ impl App {
                     }
                 }
                 Event::Art(id, key, art) if id == generation => {
-                    if let Some(g) = self.games.iter_mut().find(|g| g.key == key) {
+                    if let Some(g) = self
+                        .games
+                        .iter_mut()
+                        .find(|g| g.key == key && !g.record.custom_art())
+                    {
                         g.art = art;
                     }
                 }
-                Event::Finished(id, count) if id == generation => {
+                Event::Finished(id, failed) if id == generation => {
                     self.online = false;
-                    if count > 0 {
-                        self.notify(format!(
-                            "No artwork for {count} game(s). Try a different title in game options."
-                        ))
-                    }
+                    self.misses = failed;
+                    self.report_misses();
                 }
                 _ => {}
             }
+        }
+    }
+    fn report_misses(&mut self) {
+        self.misses.retain(|key| {
+            !self
+                .cfg
+                .records
+                .get(key)
+                .is_some_and(|r| r.custom_art() || r.hidden)
+        });
+        let count = self.misses.len();
+        if count > 0 {
+            let noun = if count == 1 { "game" } else { "games" };
+            self.notify(format!(
+                "No artwork for {count} {noun}. Try a different title in game options."
+            ));
+        } else if self
+            .message
+            .as_ref()
+            .is_some_and(|(s, _)| s.starts_with("No artwork for "))
+        {
+            self.message = None;
+        }
+    }
+    fn exclude_lookup(&mut self, key: &str) {
+        self.excluded.lock().unwrap().insert(key.to_owned());
+        if self.misses.iter().any(|v| v == key)
+            && self
+                .message
+                .as_ref()
+                .is_some_and(|(s, _)| s.starts_with("No artwork for "))
+        {
+            self.report_misses();
         }
     }
     pub fn reorder(&mut self) {
@@ -350,9 +407,7 @@ impl App {
         self.order = (0..self.games.len())
             .filter(|&i| {
                 let g = &self.games[i];
-                !g.record.hidden
-                    && (!self.starred || g.record.star)
-                    && g.display().to_lowercase().contains(&search)
+                !g.record.hidden && g.display().to_lowercase().contains(&search)
             })
             .collect();
         self.order.sort_by_cached_key(|&i| {
@@ -364,11 +419,7 @@ impl App {
                 3 => rec.sessions as u64,
                 _ => 0,
             };
-            (
-                self.cfg.favorites_first && !rec.star,
-                std::cmp::Reverse(metric),
-                g.display().to_lowercase(),
-            )
+            (std::cmp::Reverse(metric), g.display().to_lowercase())
         });
         self.scroll = 0;
         if !self.order.contains(&self.selected) {
@@ -415,42 +466,102 @@ impl App {
             .find(|(b, _)| b.contains(p))
             .map_or(Action::None, |v| v.1)
     }
+    pub fn route(&self) -> u8 {
+        match self.page {
+            Page::Folder => 0,
+            Page::Artwork => 1,
+            Page::Library if self.grid_focus => 4,
+            Page::Library if self.cfg.list => 3,
+            Page::Library => 2,
+            Page::Settings => 5,
+        }
+    }
+    pub fn menu_open(&self) -> bool {
+        self.menu.is_some() || self.sort_open
+    }
+    pub fn go_back(&mut self) {
+        use Action::*;
+        let action = if self.editor.is_some() {
+            CancelEdit
+        } else if self.custom_art {
+            CloseArtwork
+        } else if self.menu_open() {
+            Dismiss
+        } else if self.page == Page::Settings {
+            Done
+        } else if self.page == Page::Artwork {
+            Back
+        } else if self.grid_focus {
+            GridBack
+        } else if self.typing || !self.query.is_empty() {
+            Clear
+        } else {
+            return;
+        };
+        self.act(action);
+    }
+    pub fn set_zoom(&mut self, zoom: i32) {
+        let zoom = zoom.clamp(-40, 60);
+        if self.cfg.zoom == zoom {
+            return;
+        }
+        self.cfg.zoom = zoom;
+        self.lift.clear();
+        self.tilt.clear();
+        self.hover = Action::None;
+    }
+    pub fn drag_scale(&mut self, x: i32) {
+        if let Some(track) = self.slider {
+            let pos = (x - track.x).clamp(0, track.w);
+            self.set_zoom((pos * 100 + track.w / 2) / track.w - 40);
+        }
+    }
     pub fn pointer(&mut self, p: (i32, i32)) -> bool {
         self.mouse = p;
         let next = self.hit(p);
-        if self.hover == next {
-            return false;
-        }
         let card = |a| match a {
-            Action::Select(i) | Action::Play(i) | Action::Star(i) => Some(i),
+            Action::Select(i) | Action::Play(i) => Some(i),
             _ => None,
         };
         if !self.cfg.list
             && !self.grid_focus
             && self.page == Page::Library
-            && self.menu.is_none()
+            && !self.menu_open()
             && !self.custom_art
             && self.editor.is_none()
-            && card(next) != card(self.hover)
         {
-            if let Some(i) = card(self.hover) {
-                self.lift
-                    .entry(i)
-                    .or_default()
-                    .to(0., !self.cfg.reduce_motion)
+            if card(next) != card(self.hover) {
+                if let Some(i) = card(self.hover) {
+                    self.lift
+                        .entry(i)
+                        .or_default()
+                        .to(0., !self.cfg.reduce_motion);
+                }
+                if let Some(i) = card(next) {
+                    self.lift
+                        .entry(i)
+                        .or_default()
+                        .to(1., !self.cfg.reduce_motion);
+                }
             }
-            if let Some(i) = card(next) {
-                self.lift
-                    .entry(i)
-                    .or_default()
-                    .to(1., !self.cfg.reduce_motion)
+            if !self.cfg.reduce_motion {
+                if let Some((b, i)) = self.cards.iter().find(|(_, i)| Some(*i) == card(next)) {
+                    let (x, y) = self.tilt.entry(*i).or_default();
+                    let (cx, cy) = b.center();
+                    x.to((2. * (p.0 - cx) as f32 / b.w as f32).clamp(-1., 1.), true);
+                    y.to((2. * (p.1 - cy) as f32 / b.h as f32).clamp(-1., 1.), true);
+                }
             }
         }
+        // The frame timer samples cursor motion. Avoid repainting on every raw mouse event.
+        let changed = self.hover != next;
         self.hover = next;
-        true
+        changed
     }
     pub fn animating(&self) -> bool {
-        self.highlight.active() || self.lift.values().any(Motion::active)
+        self.highlight.active()
+            || self.lift.values().any(Motion::active)
+            || self.tilt.values().any(|(x, y)| x.active() || y.active())
     }
     pub fn timed(&self) -> bool {
         !self.sessions.is_empty() || self.message.is_some()
@@ -628,7 +739,6 @@ impl App {
             return;
         };
         match act {
-            Action::Star(_) => g.record.star = !g.record.star,
             Action::ClearImage(slot) => {
                 g.record.set_image(slot, PathBuf::new());
                 self.cache.reset()
@@ -641,7 +751,7 @@ impl App {
             Action::Reset => {
                 let answer = unsafe {
                     MessageBoxW(self.hwnd,
-                        wide("Reset the display name, launch target, artwork match and custom images? Your favorites and play history will stay the same.").as_ptr(),
+                        wide("Reset the display name, launch target, artwork match and custom images? Your play history will stay the same.").as_ptr(),
                         wide("Reset game overrides").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)
                 };
                 if answer != IDYES {
@@ -659,11 +769,12 @@ impl App {
         }
         self.cfg.records.insert(g.key.clone(), g.record.clone());
         self.save();
-        if act == Action::Reset {
+        if act == Action::Reset
+            || (matches!(act, Action::ClearImage(_))
+                && self.cfg.source != 2
+                && !self.games[i].record.custom_art())
+        {
             self.scan()
-        }
-        if (self.starred || self.cfg.favorites_first) && matches!(act, Action::Star(_)) {
-            self.reorder()
         }
     }
     pub fn import_image(&mut self, slot: Slot, path: &std::path::Path) {
@@ -703,7 +814,9 @@ impl App {
             }
         }
         g.record.set_image(slot, dest);
-        self.cfg.records.insert(g.key.clone(), g.record.clone());
+        let key = g.key.clone();
+        self.cfg.records.insert(key.clone(), g.record.clone());
+        self.exclude_lookup(&key);
         self.cache.reset();
         self.save();
     }
@@ -711,6 +824,7 @@ impl App {
         if self.page != Page::Library || self.editor.is_some() || self.custom_art {
             return;
         }
+        self.sort_open = false;
         let hit = self
             .targets
             .iter()
@@ -733,6 +847,7 @@ impl App {
         self.typing = false;
         self.hover = Action::None;
         self.lift.clear();
+        self.tilt.clear();
         self.menu = Some(p);
     }
     pub fn menu_key(&mut self, step: i32) {
@@ -789,7 +904,6 @@ impl App {
     fn toggle(&mut self, pref: Pref) {
         let c = &mut self.cfg;
         let flag = match pref {
-            Pref::Favorites => &mut c.favorites_first,
             Pref::Motion => &mut c.reduce_motion,
             Pref::Time => &mut c.hide_time,
             Pref::Minimize => &mut c.minimize,
@@ -798,14 +912,12 @@ impl App {
             Pref::Plain => &mut c.plain_covers,
         };
         *flag = !*flag;
-        if pref == Pref::Favorites {
-            self.reorder()
-        }
         self.save();
     }
     pub fn act(&mut self, a: Action) {
         use Action::*;
         self.typing = a == Search;
+        self.sort_open = false;
         self.menu = Option::None;
         match a {
             Options => {
@@ -835,13 +947,12 @@ impl App {
             CancelEdit => self.editor = Option::None,
             SaveEdit => self.apply_edit(),
             Toggle(pref) => self.toggle(pref),
-            Size(n) => {
-                self.cfg.cover_size = n;
-                self.scroll = 0;
+            Zoom(n) => {
+                self.set_zoom(n);
                 self.save()
             }
             SetSort(n) => {
-                self.cfg.sort = n;
+                self.cfg.sort = n.min(3);
                 self.reorder();
                 self.save()
             }
@@ -859,7 +970,11 @@ impl App {
                 let g = &mut self.games[i];
                 let hidden = !g.record.hidden;
                 g.record.hidden = hidden;
-                self.cfg.records.insert(g.key.clone(), g.record.clone());
+                let key = g.key.clone();
+                self.cfg.records.insert(key.clone(), g.record.clone());
+                if hidden {
+                    self.exclude_lookup(&key);
+                }
                 self.save();
                 self.reorder();
                 if hidden {
@@ -949,26 +1064,17 @@ impl App {
                 self.grid_focus = false;
                 self.lift.clear()
             }
-            Starred => {
-                self.starred = !self.starred;
-                self.reorder()
-            }
             Clear => {
                 self.query.clear();
                 self.reorder()
             }
-            Sort => {
-                self.cfg.sort = (self.cfg.sort + 1) % 4;
-                self.reorder();
-                self.save()
-            }
+            Sort => self.sort_open = true,
             Scan if !self.busy => self.scan(),
             Select(i) if i < self.games.len() => {
                 self.grid_focus = !self.cfg.list;
                 self.focus(i, true)
             }
             Play(i) => self.launch(i),
-            Star(i) => self.edit(i, a),
             Artwork => self.custom_art = true,
             CloseArtwork => self.custom_art = false,
             ChooseImage(slot) => {
@@ -986,6 +1092,7 @@ impl App {
         }
         self.hover = None;
         self.lift.clear();
+        self.tilt.clear();
     }
 }
 
@@ -1046,12 +1153,11 @@ mod tests {
             Pref::Maximize,
             Pref::Minimize,
             Pref::Restore,
-            Pref::Favorites,
         ] {
             app.act(Action::Toggle(option));
         }
         app.act(Action::SetSort(3));
-        app.act(Action::Size(2));
+        app.act(Action::Zoom(22));
         assert_eq!(Config::load(&file).unwrap(), app.cfg);
         app.act(Action::Hide(0));
         assert_eq!(app.order, vec![0]);
@@ -1071,6 +1177,7 @@ mod tests {
         fs::create_dir(&dir).unwrap();
         let mut app = App::new(null_mut(), Config::default());
         app.file = dir.join("library.tsv");
+        app.cfg.source = 2;
         let mut game = Game {
             key: "test".into(),
             ..Default::default()
@@ -1128,6 +1235,88 @@ mod tests {
     }
 
     #[test]
+    fn custom_images_block_queued_work_and_late_warnings() {
+        for slot in [Slot::Icon, Slot::Capsule, Slot::Banner] {
+            let mut app = App::new(null_mut(), Config::default());
+            let mut g = Game {
+                key: "only".into(),
+                name: "Fixture".into(),
+                ..Default::default()
+            };
+            g.record.set_image(slot, "image.png".into());
+            app.tx
+                .send(Event::Finished(0, vec!["only".into()]))
+                .unwrap();
+            app.events();
+            assert!(app.message.is_some());
+            app.cfg.records.insert(g.key.clone(), g.record.clone());
+            app.exclude_lookup(&g.key);
+            assert!(app.excluded.lock().unwrap().contains("only"));
+            assert!(app.message.is_none());
+            let dir = std::env::temp_dir().join("orbit-unused-test-cache");
+            let art = store::enrich(&g, 0, &dir, || panic!("artwork worker should not start"));
+            assert!(art.hero.is_none());
+            app.games.push(g);
+            app.tx
+                .send(Event::Art(
+                    0,
+                    "only".into(),
+                    Art {
+                        icon: Some("late.png".into()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+            app.tx
+                .send(Event::Finished(0, vec!["only".into()]))
+                .unwrap();
+            app.events();
+            assert!(app.message.is_none());
+            assert!(app.games[0].art.icon.is_none());
+            app.tx
+                .send(Event::Finished(0, vec!["only".into(), "other".into()]))
+                .unwrap();
+            app.events();
+            assert_eq!(app.misses, vec!["other"]);
+        }
+    }
+
+    #[test]
+    fn back_preserves_search_and_reduced_motion_skips_tilt() {
+        let mut app = App::new(null_mut(), Config::default());
+        app.page = Page::Library;
+        app.games.push(Game {
+            name: "Example".into(),
+            ..Default::default()
+        });
+        app.query = "exa".into();
+        app.reorder();
+        app.act(Action::Select(0));
+        app.act(Action::Artwork);
+        app.go_back();
+        assert!(app.grid_focus && !app.custom_art);
+        app.go_back();
+        assert!(!app.grid_focus);
+        assert_eq!(app.query, "exa");
+        app.act(Action::Sort);
+        app.go_back();
+        assert!(!app.sort_open);
+        app.go_back();
+        assert!(app.query.is_empty());
+        app.cfg.reduce_motion = true;
+        let b = crate::draw::r(25, 100, 160, 240);
+        app.cards.push((b, 0));
+        app.hits.push((b, Action::Select(0)));
+        app.pointer((35, 140));
+        assert!(!app.animating() && app.tilt.is_empty());
+        app.cfg.reduce_motion = false;
+        app.pointer((40, 140));
+        assert!(app.animating() && app.tilt[&0].0.end < 0.);
+        app.pointer((174, 140));
+        assert!(app.tilt[&0].0.end > 0.);
+    }
+
+    #[test]
     fn records_process_time_and_search() {
         let mut app = App::new(null_mut(), Config::default());
         let tmp = std::env::temp_dir().join(format!("orbit-session-{}.tsv", std::process::id()));
@@ -1149,10 +1338,11 @@ mod tests {
         app.reorder();
         assert_eq!(app.order, vec![0]);
         app.games[0].record.seconds = 67;
-        app.act(Action::Star(0));
+        app.cfg
+            .records
+            .insert("demo".into(), app.games[0].record.clone());
         app.act(Action::Clear);
-        app.act(Action::Starred);
-        assert_eq!(app.order, vec![0]);
+        assert_eq!(app.order, vec![0, 1]);
         let mut child = Command::new("where.exe")
             .arg("where.exe")
             .stdout(std::process::Stdio::null())
@@ -1178,7 +1368,7 @@ mod tests {
         assert!(app.sessions.is_empty());
         let cfg = Config::load(&tmp).unwrap();
         let history = &cfg.records["demo"];
-        assert!(history.seconds >= 67 && history.seconds < 72 && history.star && history.last > 0);
+        assert!(history.seconds >= 67 && history.seconds < 72 && history.last > 0);
         assert_eq!(history.sessions, 1);
         std::fs::remove_file(tmp).unwrap();
     }

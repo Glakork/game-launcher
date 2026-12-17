@@ -24,7 +24,6 @@ pub struct Record {
     pub seconds: u64,
     pub last: u64,
     pub sessions: u32,
-    pub star: bool,
     pub cover: PathBuf,
     pub banner: PathBuf,
     pub icon: PathBuf,
@@ -42,8 +41,8 @@ pub struct Config {
     pub review_art: bool,
     pub list: bool,
     pub sort: usize,
-    pub cover_size: usize,
-    pub favorites_first: bool,
+    // Offset from 100% so the default stays at the original resolution.
+    pub zoom: i32,
     pub reduce_motion: bool,
     pub hide_time: bool,
     pub minimize: bool,
@@ -77,8 +76,16 @@ impl Config {
                     cfg.sort = o.parse::<usize>().unwrap_or(0).min(3);
                 }
                 ["view", size, flags @ ..] => {
-                    cfg.cover_size = size.parse::<usize>().unwrap_or(0).min(2);
-                    cfg.favorites_first = flags.contains(&"favorites");
+                    let prior = match *size {
+                        "1" => -24,
+                        "2" => 32,
+                        _ => 0,
+                    };
+                    cfg.zoom = flags
+                        .iter()
+                        .find_map(|s| s.strip_prefix("zoom=")?.parse::<i32>().ok())
+                        .unwrap_or(prior)
+                        .clamp(-40, 60);
                     cfg.reduce_motion = flags.contains(&"motion");
                     cfg.hide_time = flags.contains(&"time");
                     cfg.minimize = flags.contains(&"minimize");
@@ -87,14 +94,13 @@ impl Config {
                     cfg.plain_covers = flags.contains(&"plain");
                 }
                 ["root", p] if !p.is_empty() => cfg.folders.push(p.into()),
-                ["game", key, secs, last, count, star, cover, exe, extra @ ..] => {
+                ["game", key, secs, last, count, _, cover, exe, extra @ ..] => {
                     cfg.records.insert(
                         key.to_string(),
                         Record {
                             seconds: secs.parse().unwrap_or(0),
                             last: last.parse().unwrap_or(0),
                             sessions: count.parse().unwrap_or(0),
-                            star: *star == "1",
                             cover: cover.into(),
                             exe: exe.into(),
                             artwork_title: extra.first().copied().unwrap_or_default().to_string(),
@@ -126,9 +132,8 @@ impl Config {
             self.list as u8,
             self.sort
         )?;
-        write!(f, "view\t{}", self.cover_size)?;
+        write!(f, "view\t0\tzoom={}", self.zoom)?;
         for (enabled, name) in [
-            (self.favorites_first, "favorites"),
             (self.reduce_motion, "motion"),
             (self.hide_time, "time"),
             (self.minimize, "minimize"),
@@ -151,7 +156,7 @@ impl Config {
                 r.seconds,
                 r.last,
                 r.sessions,
-                r.star as u8,
+                0, // Reserved to keep older game rows readable.
                 r.cover.display(),
                 r.exe.display(),
                 r.artwork_title,
@@ -192,6 +197,11 @@ pub enum Slot {
     Icon,
 }
 impl Record {
+    pub fn custom_art(&self) -> bool {
+        [&self.cover, &self.banner, &self.icon]
+            .iter()
+            .any(|path| !path.as_os_str().is_empty())
+    }
     pub fn image(&self, slot: Slot) -> &Path {
         match slot {
             Slot::Capsule => &self.cover,
@@ -525,7 +535,6 @@ mod tests {
         cfg.records.insert(
             "steam:42".into(),
             Record {
-                star: true,
                 last: 123,
                 seconds: 101,
                 sessions: 2,
@@ -555,7 +564,7 @@ mod tests {
         )
         .unwrap();
         let old = Config::load(&f).unwrap();
-        assert!(old.review_art && old.list && old.records["steam:42"].star);
+        assert!(old.review_art && old.list && old.records["steam:42"].seconds == 10);
         for path in [tmp.join("steamapps"), cache] {
             fs::remove_dir_all(path).unwrap()
         }

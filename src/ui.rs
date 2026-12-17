@@ -12,8 +12,7 @@ use crate::{
 };
 const WHITE: Color = 0xffffffff;
 const PLAY: &str = "\u{e768}";
-const STAR: &str = "\u{e734}";
-const FULL: &str = "\u{e735}";
+const SORT_NAMES: [&str; 4] = ["Name (A–Z)", "Last played", "Playtime", "Sessions"];
 const FOLDER: &str = "folder";
 const RIGHT: &str = "\u{e72a}";
 const LEFT: &str = "\u{e72b}";
@@ -103,10 +102,15 @@ pub fn render(app: &mut App, c: &Canvas) {
     };
     c.clear(t.bg);
     app.targets.clear();
+    app.cards.clear();
+    app.slider = Option::None;
     match app.page {
         Page::Folder | Page::Artwork => ui.setup(app),
         Page::Settings => ui.settings(app),
         Page::Library => ui.library(app),
+    }
+    if app.page == Page::Library && app.sort_open {
+        ui.sort_menu(app);
     }
     if app.page == Page::Library && !app.order.is_empty() {
         if let Some(anchor) = app.menu {
@@ -128,6 +132,41 @@ pub fn render(app: &mut App, c: &Canvas) {
     }
     app.hits = ui.hits;
 }
+// On animation ticks the back buffer already contains the static grid.
+pub fn animate_covers(app: &mut App, c: &Canvas) -> bool {
+    if app.page != Page::Library
+        || app.cfg.list
+        || app.grid_focus
+        || app.menu_open()
+        || app.custom_art
+        || app.editor.is_some()
+        || app.message.is_some()
+        || app.lift.is_empty()
+        || app.cards.is_empty()
+    {
+        return false;
+    }
+    let mut ui = Ui {
+        c,
+        t: Theme::new(app.cfg.theme),
+        hover: app.hover,
+        hits: std::mem::take(&mut app.hits),
+    };
+    ui.hits.retain(|(_, action)| !matches!(action, Play(_)));
+    let top = c.h - app.viewport;
+    let clip = c.clip(r(0, top, c.w, app.viewport), 0);
+    for n in 0..app.cards.len() {
+        let (b, i) = app.cards[n];
+        if app.lift.contains_key(&i) {
+            c.fill(b.grow(12), 0, ui.t.bg);
+            ui.cover(app, b, i, top);
+        }
+    }
+    c.restore(clip);
+    app.hits = ui.hits;
+    true
+}
+
 struct Ui<'a> {
     c: &'a Canvas,
     t: Theme,
@@ -192,6 +231,107 @@ impl Ui<'_> {
                 t.soft
             },
         );
+    }
+    fn zoom_slider(&mut self, app: &mut App, b: R) {
+        let c = self.c;
+        let t = self.t;
+        let y = b.center().1;
+        let track = r(b.x + 37, y - 14, b.w - 133, 28);
+        app.slider = Some(track);
+        let knob = track.x + (app.cfg.zoom + 40) * track.w / 100;
+        let hot = app.dragging || self.hover == Scale;
+        self.hits.push((track.grow(6), Scale));
+        self.tool(
+            r(b.x, y - 14, 28, 28),
+            Zoom(app.cfg.zoom - 10),
+            "\u{e738}",
+            false,
+        );
+        self.tool(
+            r(b.x + b.w - 86, y - 14, 28, 28),
+            Zoom(app.cfg.zoom + 10),
+            "\u{e710}",
+            false,
+        );
+        c.fill(r(track.x, y - 2, track.w, 4), 2, mix(t.panel, t.fg, 0.18));
+        c.fill(r(track.x, y - 2, knob - track.x, 4), 2, t.accent);
+        if hot {
+            c.fill(r(knob - 13, y - 13, 26, 26), 13, alpha(t.accent, 56));
+        }
+        c.fill(r(knob - 7, y - 7, 14, 14), 7, t.hot);
+        c.fill(r(knob - 4, y - 4, 8, 8), 4, WHITE);
+        let reset = r(b.x + b.w - 54, y - 15, 54, 30);
+        self.hits.push((reset, Zoom(0)));
+        c.fill(
+            reset,
+            8,
+            if self.hover == Zoom(0) {
+                t.edge
+            } else {
+                t.panel
+            },
+        );
+        c.center(reset, &format!("{}%", 100 + app.cfg.zoom), 13, t.fg, true);
+    }
+    fn sort_menu(&mut self, app: &App) {
+        let Some((anchor, _)) = self.hits.iter().find(|(_, a)| *a == Sort).copied() else {
+            return;
+        };
+        let c = self.c;
+        let t = self.t;
+        let b = r(
+            if app.cfg.list {
+                anchor.x
+            } else {
+                anchor.x + anchor.w - 202
+            },
+            anchor.y + anchor.h + 6,
+            202,
+            168,
+        );
+        self.hits.clear();
+        self.hits.push((r(0, 0, c.w, c.h), Dismiss));
+        for i in 1..=6 {
+            c.fill(
+                r(b.x, b.y + 4, b.w, b.h).grow(i * 2),
+                12 + i * 2,
+                0x09000000,
+            );
+        }
+        let surface = mix(t.surface, t.fg, 0.045);
+        c.fill(b, 12, surface);
+        c.stroke(b, 12, t.edge, 1.);
+        for (i, name) in SORT_NAMES.iter().enumerate() {
+            let row = r(b.x + 6, b.y + 6 + i as i32 * 39, b.w - 12, 39);
+            self.hits.push((row, SetSort(i)));
+            let selected = app.cfg.sort == i;
+            if self.hover == SetSort(i) || selected {
+                c.fill(
+                    row,
+                    8,
+                    mix(
+                        surface,
+                        t.accent,
+                        if self.hover == SetSort(i) { 0.26 } else { 0.13 },
+                    ),
+                );
+            }
+            c.label(
+                r(row.x + 14, row.y, row.w - 52, row.h),
+                name,
+                15,
+                if selected { t.hot } else { t.fg },
+                true,
+            );
+            if selected {
+                c.icon(
+                    r(row.x + row.w - 35, row.y, 30, row.h),
+                    "\u{e73e}",
+                    15,
+                    t.hot,
+                );
+            }
+        }
     }
     fn brand(&self, x: i32, y: i32, white: bool) {
         let c = self.c;
@@ -511,11 +651,7 @@ impl Ui<'_> {
             c.fill(r(0, 78, pane, h - 78), 0, t.surface);
             c.fill(r(pane, 78, 1, h - 78), 0, t.edge);
         }
-        let title = if app.starred {
-            "Favorites"
-        } else {
-            "All games"
-        };
+        let title = "All games";
         let title_size = if app.cfg.list { 19 } else { 26 };
         let yy = if app.cfg.list { 84 } else { 99 };
         c.label(r(pad, yy, 150, 42), title, title_size, t.fg, true);
@@ -523,25 +659,33 @@ impl Ui<'_> {
         c.fill(count, 9, mix(t.panel, t.accent, 0.18));
         c.center(count, &app.order.len().to_string(), 13, t.hot, true);
         let controls = if app.cfg.list { 127 } else { 101 };
-        let sort_x = if app.cfg.list { pad - 5 } else { w - pad - 245 };
-        let sort = r(sort_x, controls, 149, 36);
-        if self.hover == Sort {
+        let sort_x = if app.cfg.list { pad - 5 } else { w - pad - 213 };
+        let sort = r(sort_x, controls, 161, 36);
+        if !app.cfg.list {
+            self.zoom_slider(app, r(sort_x - 286, controls, 260, 36));
+            c.fill(r(sort_x - 13, controls + 7, 1, 22), 0, t.edge);
+        }
+        if self.hover == Sort || app.sort_open {
             c.fill(sort, 8, t.panel)
         }
         self.hits.push((sort, Sort));
         c.icon(r(sort.x, sort.y, 32, sort.h), "\u{e8cb}", 15, t.soft);
         c.label(
             r(sort.x + 32, sort.y, 115, sort.h),
-            ["Name (A–Z)", "Last played", "Playtime", "Sessions"][app.cfg.sort],
+            SORT_NAMES[app.cfg.sort],
             14,
             t.soft,
             true,
         );
-        self.tool(
-            r(pane - pad - 80, controls, 36, 36),
-            Starred,
-            if app.starred { FULL } else { STAR },
-            app.starred,
+        c.icon(
+            r(sort.x + 128, controls, 28, 36),
+            if app.sort_open {
+                "\u{e70e}"
+            } else {
+                "\u{e70d}"
+            },
+            12,
+            t.soft,
         );
         self.tool(
             r(pane - pad - 36, controls, 36, 36),
@@ -616,12 +760,8 @@ impl Ui<'_> {
                 } else {
                     self.button(
                         r(w / 2 - 91, y + 78, 182, 44),
-                        if app.query.is_empty() { Starred } else { Clear },
-                        if app.query.is_empty() {
-                            "Show all games"
-                        } else {
-                            "Clear search"
-                        },
+                        Clear,
+                        "Clear search",
                         "",
                         true,
                     );
@@ -630,14 +770,16 @@ impl Ui<'_> {
             return;
         }
         let top = 78 + header;
+        let usable = w - 2 * pad + 22;
+        let base = usable / ((w - 40) / 213).max(3) - 22;
+        let step = (base * (100 + app.cfg.zoom) + 50) / 100 + 22;
         app.viewport = h - top;
         if app.cfg.list {
             app.cols = 1;
             app.row = 56;
         } else {
-            app.cols = ((w - 40) / [213, 165, 279][app.cfg.cover_size]).max(3) as usize;
-            app.row = ((w - 2 * pad + 22) / app.cols as i32 - 22) * 3 / 2
-                + if app.cfg.hide_time { 62 } else { 84 };
+            app.cols = (usable / step).max(1) as usize;
+            app.row = (step - 22) * 3 / 2 + if app.cfg.hide_time { 62 } else { 84 };
         }
         app.max_scroll =
             (app.order.len().div_ceil(app.cols) as i32 * app.row - app.viewport + 12).max(0);
@@ -694,15 +836,18 @@ impl Ui<'_> {
                 );
                 if app.status(i).is_some() {
                     c.fill(r(pane - 39, b.y + 22, 8, 8), 4, 0xff43db94)
-                } else if g.record.star {
-                    c.icon(r(pane - 46, b.y, 26, b.h), FULL, 14, t.hot)
                 }
             }
         } else {
-            let step = (w - 2 * pad + 22) / app.cols as i32;
-            for (j, &i) in app.order.iter().enumerate() {
+            let inset = if app.order.len() >= app.cols {
+                (usable % step) / 2
+            } else {
+                0
+            };
+            for j in 0..app.order.len() {
+                let i = app.order[j];
                 let b = r(
-                    pad + (j % app.cols) as i32 * step,
+                    pad + inset + (j % app.cols) as i32 * step,
                     y + 7 + (j / app.cols) as i32 * app.row,
                     step - 22,
                     app.row - if app.cfg.hide_time { 62 } else { 84 },
@@ -710,13 +855,6 @@ impl Ui<'_> {
                 if b.y + b.h + 65 < top || b.y >= h + 10 {
                     continue;
                 }
-                let amt = app.lift.get(&i).map_or(0., |m| m.value());
-                let card = if app.cfg.reduce_motion {
-                    b
-                } else {
-                    b.grow((amt * 6.) as i32)
-                };
-                let g = &app.games[i];
                 let area = r(
                     b.x - 6,
                     (b.y - 7).max(top),
@@ -725,91 +863,10 @@ impl Ui<'_> {
                 );
                 self.hits.push((area, Select(i)));
                 app.targets.push((area, i));
-                if amt > 0. {
-                    for k in 1..=6 {
-                        c.fill(
-                            card.grow(k * 2),
-                            14 + k * 2,
-                            alpha(t.accent, (amt * 11.) as u32),
-                        )
-                    }
-                }
-                if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), 432) {
-                    c.image(card, img, 13)
-                } else {
-                    self.placeholder(card, g, &mut app.cache, false, app.cfg.plain_covers);
-                }
-                c.stroke(
-                    card,
-                    13,
-                    if amt > 0. {
-                        alpha(t.hot, (amt * 255.) as u32)
-                    } else {
-                        alpha(t.fg, 29)
-                    },
-                    if amt > 0. { 2. } else { 1. },
-                );
-                let playing = app.status(i);
-                if amt > 0.02 || playing.is_some() {
-                    let clip = c.clip(card, 13);
-                    c.grad(
-                        r(card.x, card.y + card.h / 2, card.w, card.h / 2 + 2),
-                        0,
-                        0,
-                        alpha(0, (180. * amt) as u32),
-                        false,
-                    );
-                    c.restore(clip);
-                    let button = r(card.x + card.w - 62, card.y + card.h - 62, 46, 46);
-                    if playing.is_some() {
-                        c.fill(r(card.x + 12, card.y + card.h - 44, 111, 31), 9, 0xff123328);
-                        c.center(
-                            r(card.x + 12, card.y + card.h - 44, 111, 31),
-                            playing.unwrap_or(""),
-                            13,
-                            0xff83ffd0,
-                            true,
-                        );
-                    } else {
-                        if button.y >= top {
-                            self.hits.push((button, Play(i)))
-                        }
-                        c.fill(
-                            button,
-                            23,
-                            alpha(
-                                if self.hover == Play(i) {
-                                    t.hot
-                                } else {
-                                    t.accent
-                                },
-                                (amt * 255.) as u32,
-                            ),
-                        );
-                        c.icon(button, PLAY, 22, alpha(WHITE, (amt * 255.) as u32));
-                    }
-                }
-                c.label(
-                    r(b.x, b.y + b.h + 9, b.w - 29, 28),
-                    g.display(),
-                    16,
-                    t.fg,
-                    true,
-                );
-                let fav = r(b.x + b.w - 29, b.y + b.h + 9, 30, 30);
-                if fav.y >= top {
-                    self.hits.push((fav, Star(i)))
-                }
-                c.icon(
-                    fav,
-                    if g.record.star { FULL } else { STAR },
-                    15,
-                    if g.record.star || self.hover == Star(i) {
-                        t.hot
-                    } else {
-                        t.soft
-                    },
-                );
+                app.cards.push((b, i));
+                self.cover(app, b, i, top);
+                let g = &app.games[i];
+                c.label(r(b.x, b.y + b.h + 9, b.w, 28), g.display(), 16, t.fg, true);
                 if app.cfg.hide_time {
                     continue;
                 }
@@ -837,6 +894,80 @@ impl Ui<'_> {
         }
         if app.cfg.list {
             self.detail(app, r(pane + 1, 78, w - pane - 1, h - 78), false)
+        }
+    }
+    fn cover(&mut self, app: &mut App, b: R, i: usize, top: i32) {
+        let c = self.c;
+        let t = self.t;
+        let amt = app.lift.get(&i).map_or(0., |m| m.value());
+        let card = if app.cfg.reduce_motion {
+            b
+        } else {
+            b.grow((amt * 5.) as i32)
+        };
+        let g = &app.games[i];
+        if amt > 0. {
+            for k in 1..=6 {
+                c.fill(card.grow(k), 14 + k, alpha(t.accent, (amt * 11.) as u32))
+            }
+        }
+        if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), 432) {
+            c.image(card, img, 13)
+        } else {
+            self.placeholder(card, g, &mut app.cache, false, app.cfg.plain_covers);
+        }
+        c.stroke(
+            card,
+            13,
+            if amt > 0. {
+                alpha(t.hot, (amt * 255.) as u32)
+            } else {
+                alpha(t.fg, 29)
+            },
+            if amt > 0. { 2. } else { 1. },
+        );
+        let playing = app.status(i);
+        if amt > 0.02 || playing.is_some() {
+            let clip = c.clip(card, 13);
+            c.grad(
+                r(card.x, card.y + card.h / 2, card.w, card.h / 2 + 2),
+                0,
+                0,
+                alpha(0, (180. * amt) as u32),
+                false,
+            );
+            c.restore(clip);
+            let button = r(card.x + card.w - 62, card.y + card.h - 62, 46, 46);
+            if playing.is_some() {
+                c.fill(r(card.x + 12, card.y + card.h - 44, 111, 31), 9, 0xff123328);
+                c.center(
+                    r(card.x + 12, card.y + card.h - 44, 111, 31),
+                    playing.unwrap_or(""),
+                    13,
+                    0xff83ffd0,
+                    true,
+                );
+            } else {
+                if button.y >= top {
+                    self.hits.push((button, Play(i)))
+                }
+                c.fill(
+                    button,
+                    23,
+                    alpha(
+                        if self.hover == Play(i) {
+                            t.hot
+                        } else {
+                            t.accent
+                        },
+                        (amt * 255.) as u32,
+                    ),
+                );
+                c.icon(button, PLAY, 22, alpha(WHITE, (amt * 255.) as u32));
+            }
+        }
+        if let Some((x, y)) = app.tilt.get(&i).filter(|_| !app.cfg.reduce_motion) {
+            c.tilt(card, top, x.value(), y.value(), amt);
         }
     }
     fn placeholder(&self, b: R, g: &Game, cache: &mut Cache, wide: bool, plain: bool) {
@@ -967,26 +1098,16 @@ impl Ui<'_> {
             true,
         );
         self.tool(
-            r(x + 161, action_y, 48, 48),
-            Star(i),
-            if g.record.star { FULL } else { STAR },
-            g.record.star,
-        );
-        self.tool(
             r(x + width - 46, action_y, 46, 48),
             Options,
             "\u{e712}",
             app.menu.is_some(),
         );
-        self.button(
-            r(x + 222, action_y + 2, 128, 44),
-            Artwork,
-            "Artwork",
-            "\u{eb9f}",
-            false,
-        );
-        let col = width / 3;
-        for (j, (icon, k, v)) in [
+        let inline = width >= 685;
+        let stat_x = x + if inline { 189 } else { 0 };
+        let stat_y = action_y + if inline { 0 } else { 72 };
+        let col = (if inline { width - 246 } else { width } / 3).min(192);
+        for (j, (icon, label, value)) in [
             (CLOCK, "Playtime", duration(g.record.seconds)),
             ("\u{e787}", "Last played", last(g.record.last)),
             ("\u{e7fc}", "Sessions", g.record.sessions.to_string()),
@@ -994,28 +1115,26 @@ impl Ui<'_> {
         .iter()
         .enumerate()
         {
-            let sx = x + j as i32 * col;
-            if j != 0 {
-                c.fill(r(sx - 18, y + 99, 1, 46), 0, t.edge)
-            }
-            c.icon(r(sx, y + 93, 19, 25), icon, 14, t.soft);
-            c.label(r(sx + 23, y + 93, col - 37, 25), k, 14, t.soft, false);
-            c.label(r(sx, y + 118, col - 12, 32), v, 19, t.fg, true);
+            let sx = stat_x + j as i32 * col;
+            c.icon(r(sx, stat_y + 1, 24, 46), icon, 19, t.soft);
+            c.label(r(sx + 33, stat_y, col - 37, 21), label, 13, t.soft, false);
+            c.label(r(sx + 33, stat_y + 21, col - 37, 26), value, 16, t.fg, true);
         }
-        c.fill(r(x, y + 170, width, 1), 0, t.edge);
+        let y = stat_y + 70;
+        c.fill(r(x, y, width, 1), 0, t.edge);
         if !g.art.description.is_empty() {
-            c.label(r(x, y + 187, width, 28), "About this game", 17, t.fg, true);
+            c.label(r(x, y + 23, width, 28), "About this game", 17, t.fg, true);
             c.body(
-                r(x, y + 222, width.min(940), b.h - hh - 235),
+                r(x, y + 58, width.min(940), b.y + b.h - y - 68),
                 &g.art.description,
                 15,
                 t.soft,
             );
         } else {
-            c.label(r(x, y + 187, width, 28), "Installation", 17, t.fg, true);
-            c.icon(r(x, y + 221, 22, 24), FOLDER, 17, t.soft);
+            c.label(r(x, y + 23, width, 28), "Installation", 17, t.fg, true);
+            c.icon(r(x, y + 57, 22, 24), FOLDER, 17, t.soft);
             c.label(
-                r(x + 27, y + 221, width - 30, 24),
+                r(x + 27, y + 57, width - 30, 24),
                 &g.target().unwrap_or(&g.dir).display().to_string(),
                 14,
                 t.soft,
@@ -1090,7 +1209,6 @@ mod tests {
                 steam: Some(id),
                 ..Default::default()
             };
-            g.record.star = id % 4 != 0 || id == 1091500;
             g.record.seconds = (id % 300000) as u64;
             g.record.sessions = 13;
             g.record.last = now() - 90000;
@@ -1100,8 +1218,23 @@ mod tests {
         app.reorder();
         app.selected = 2;
         app.lift.entry(2).or_default().to(1., false);
+        let tilt = app.tilt.entry(2).or_default();
+        tilt.0.to(-0.95, false);
+        tilt.1.to(0.24, false);
         render(&mut app, &c);
         c.png("target/grid.png");
+        app.act(Sort);
+        render(&mut app, &c);
+        assert_eq!(
+            app.hits
+                .iter()
+                .filter(|(_, a)| matches!(a, SetSort(_)))
+                .count(),
+            4
+        );
+        c.png("target/sort.png");
+        app.go_back();
+        render(&mut app, &c);
         app.context((305, 277));
         assert_eq!(app.selected, 1);
         render(&mut app, &c);
@@ -1123,6 +1256,9 @@ mod tests {
         render(&mut app, &c);
         app.act(Dismiss);
         render(&mut app, &c);
+        assert!(!app.hits.iter().any(|(_, a)| *a == Artwork));
+        app.act(Options);
+        render(&mut app, &c);
         assert!(app.hits.iter().any(|(_, a)| *a == Artwork));
         app.act(Artwork);
         render(&mut app, &c);
@@ -1139,6 +1275,37 @@ mod tests {
             assert!(app.hits.iter().any(|(_, a)| *a == ClearImage(slot)));
         }
         c.png("target/art-filled.png");
+        app.act(CloseArtwork);
+        app.cfg.list = false;
+        app.lift.entry(2).or_default().to(1., false);
+        let tilt = app.tilt.entry(2).or_default();
+        tilt.0.to(1., false);
+        tilt.1.to(-0.2, false);
+        render(&mut app, &c);
+        c.png("target/tilt.png");
+        let wide_grid = Canvas::new(1844, 1185, 1.);
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            render(&mut app, &wide_grid);
+        }
+        println!(
+            "Time to paint 10 full grid frames at 1844x1185 = {:?}",
+            start.elapsed()
+        );
+        let start = std::time::Instant::now();
+        for _ in 0..10 {
+            assert!(animate_covers(&mut app, &wide_grid));
+        }
+        println!(
+            "Time to paint 10 single-cover frames at 1844x1185 = {:?}",
+            start.elapsed()
+        );
+        render(&mut app, &c);
+        app.act(Select(2));
+        render(&mut app, &c);
+        c.png("target/detail.png");
+        app.go_back();
+        app.cfg.list = true;
         for slot in [Slot::Capsule, Slot::Banner, Slot::Icon] {
             app.games[2].record.set_image(slot, Default::default());
         }

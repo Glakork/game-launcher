@@ -10,22 +10,12 @@ impl Ui<'_> {
         let t = self.t;
         let mut entries = vec![
             (Play(i), app.status(i).unwrap_or("Play"), PLAY, false),
-            (
-                Star(i),
-                if g.record.star {
-                    "Remove from favorites"
-                } else {
-                    "Add to favorites"
-                },
-                if g.record.star { FULL } else { STAR },
-                false,
-            ),
             (Begin(Field::Name), "Rename", "\u{e70f}", true),
             (Begin(Field::Playtime), "Edit playtime", CLOCK, false),
             (Begin(Field::Sessions), "Edit sessions", "\u{e7fc}", false),
             (Artwork, "Custom artwork", PICTURE, true),
         ];
-        if app.cfg.source != 2 {
+        if app.cfg.source != 2 && !g.record.custom_art() {
             entries.push((
                 Begin(Field::Artwork),
                 "Match artwork by title",
@@ -121,7 +111,7 @@ impl Ui<'_> {
             ),
             Field::Artwork => (
                 "Match artwork by title",
-                "Custom images take priority. Leave blank for the original title.",
+                "Leave blank to use the original game title.",
                 "Find artwork",
             ),
         };
@@ -250,7 +240,7 @@ impl Ui<'_> {
         c.fill(r(x + 209, y + 385, 521, 1), 0, t.edge);
         c.label(
             r(x + 209, y + 487, 530, 22),
-            "PNG, JPEG, BMP, GIF, TIFF or ICO. Use the reset arrow to remove a custom image.",
+            "PNG, JPEG, BMP, GIF, TIFF or ICO. Custom art pauses online lookups for this game.",
             12,
             t.soft,
             false,

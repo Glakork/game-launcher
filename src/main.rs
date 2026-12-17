@@ -8,7 +8,7 @@ mod sky;
 mod store;
 mod ui;
 use app::{Action, App, Page, WAKE};
-use draw::{Canvas, Engine};
+use draw::{Canvas, Engine, Slide};
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
@@ -25,10 +25,27 @@ fn wide(text: &str) -> Vec<u16> {
 }
 
 const CLOSE: u32 = WM_APP + 2;
+const GO_BACK: u32 = WM_APP + 3;
+const DRAG_ENDED: u32 = WM_APP + 4;
 const MOUSE_LEAVE: u32 = 0x02a3;
+const APPCOMMAND_BROWSER_BACKWARD: isize = 1;
 
 unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     match msg {
+        WM_XBUTTONDOWN | WM_XBUTTONUP if (wp >> 16) as u16 == XBUTTON1 => {
+            if msg == WM_XBUTTONUP {
+                PostMessageW(hwnd, GO_BACK, 0, 0);
+            }
+            1
+        }
+        WM_APPCOMMAND if ((lp >> 16) & 0xfff) == APPCOMMAND_BROWSER_BACKWARD => {
+            PostMessageW(hwnd, GO_BACK, 0, 0);
+            1
+        }
+        WM_CAPTURECHANGED => {
+            PostMessageW(hwnd, DRAG_ENDED, 0, 0);
+            0
+        }
         WM_DESTROY => {
             PostQuitMessage(0);
             0
@@ -75,37 +92,20 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn keyboard(app: &mut App, key: u16, ctrl: bool) {
     use Action::*;
-    if app.editor.is_some() {
-        if key == VK_ESCAPE {
-            app.act(CancelEdit)
-        }
+    if key == VK_ESCAPE || key == VK_BROWSER_BACK {
+        app.go_back();
         return;
     }
-    if app.custom_art {
-        if key == VK_ESCAPE {
-            app.act(CloseArtwork)
-        }
+    if app.editor.is_some() || app.custom_art || app.dragging {
         return;
     }
-    if app.menu.is_some() {
+    if app.menu_open() {
         match key {
-            VK_ESCAPE | VK_APPS => app.act(Dismiss),
+            VK_APPS => app.act(Dismiss),
             VK_UP => app.menu_key(-1),
             VK_DOWN => app.menu_key(1),
             VK_RETURN if app.hover != Action::None => app.act(app.hover),
             _ => {}
-        }
-        return;
-    }
-    if key == VK_ESCAPE {
-        if app.page == Page::Settings {
-            app.act(Done)
-        } else if app.page == Page::Artwork {
-            app.act(Back)
-        } else if app.typing || !app.query.is_empty() {
-            app.act(Clear)
-        } else if app.grid_focus {
-            app.act(GridBack)
         }
         return;
     }
@@ -166,16 +166,23 @@ fn main() {
             return;
         }
         let scale = GetDpiForSystem() as f32 / 96.;
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
-        let w = ((1240. * scale) as i32).min(sw - 50);
-        let h = ((820. * scale) as i32).min(sh - 90);
+        let mut area = RECT {
+            left: 0,
+            top: 0,
+            right: GetSystemMetrics(SM_CXSCREEN),
+            bottom: GetSystemMetrics(SM_CYSCREEN),
+        };
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut area as *mut RECT).cast(), 0);
+        let (sw, sh) = (area.right - area.left, area.bottom - area.top);
+        let w = ((1860. * scale) as i32).min(sw - 48);
+        let h = ((1230. * scale) as i32).min(sh - 48);
         let hwnd = CreateWindowExW(
             0,
             name.as_ptr(),
-            wide("Orbit  |  Game Launcher").as_ptr(),
+            wide("Orbit").as_ptr(),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
-            (sw - w) / 2,
-            (sh - h) / 2 - 16,
+            area.left + (sw - w) / 2,
+            area.top + (sh - h) / 2,
             w,
             h,
             null_mut(),
@@ -205,11 +212,14 @@ fn main() {
         }
         let mut theme = 99;
         let mut animation = false;
+        let mut dirty = true;
         let mut timed = false;
         let mut scale = scale;
         let mut down = Action::None;
         let mut frame: Option<(i32, i32, f32, Canvas)> = None;
         let mut input = editor::NativeInput::default();
+        let mut route = app.route();
+        let mut slide: Option<Slide> = None;
         ShowWindow(
             hwnd,
             if app.cfg.maximize {
@@ -220,9 +230,18 @@ fn main() {
         );
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            // Back works even when the native text editor has focus.
+            if msg.hwnd == input.handle
+                && !input.handle.is_null()
+                && ((msg.message == WM_XBUTTONUP && (msg.wParam >> 16) as u16 == XBUTTON1)
+                    || (msg.message == WM_SYSKEYDOWN && msg.wParam as u16 == VK_LEFT))
+            {
+                PostMessageW(hwnd, GO_BACK, 0, 0);
+                continue;
+            }
             if !input.handle.is_null() && msg.hwnd == input.handle && msg.message == WM_KEYDOWN {
                 match msg.wParam as u16 {
-                    VK_ESCAPE => app.act(Action::CancelEdit),
+                    VK_ESCAPE | VK_BROWSER_BACK => app.act(Action::CancelEdit),
                     VK_RETURN => {
                         if let Some(e) = app.editor.as_mut() {
                             e.value = input.text()
@@ -271,15 +290,43 @@ fn main() {
                         if app.page == Page::Settings {
                             scale = scale.max((w as f32 / 1410.).min(h as f32 / 895.).min(1.6));
                         }
+                        let new_route = app.route();
+                        if route != new_route {
+                            slide = None;
+                            if !app.cfg.reduce_motion
+                                && frame.as_ref().is_some_and(|f| f.0 == w && f.1 == h)
+                            {
+                                let old = frame.take().unwrap().3;
+                                slide = Some(Slide::new(old, scale, route, new_route));
+                            }
+                            route = new_route;
+                        }
                         if !frame
                             .as_ref()
                             .is_some_and(|v| v.0 == w && v.1 == h && v.2 == scale)
                         {
+                            dirty = true;
                             frame = Some((w, h, scale, Canvas::new(w, h, scale)));
                         }
                         let c = &frame.as_ref().unwrap().3;
-                        ui::render(&mut app, c);
-                        c.present(dc);
+                        if slide
+                            .as_ref()
+                            .is_some_and(|s| s.finished(c) || app.cfg.reduce_motion)
+                        {
+                            slide = None;
+                            dirty = true;
+                        }
+                        if dirty || (slide.is_none() && !ui::animate_covers(&mut app, c)) {
+                            ui::render(&mut app, c);
+                        }
+                        dirty = false;
+                        app.lift.retain(|_, motion| motion.value() > 0.);
+                        app.tilt.retain(|key, _| app.lift.contains_key(key));
+                        if let Some(s) = &slide {
+                            s.present(c, dc);
+                        } else {
+                            c.present(dc);
+                        }
                         if let Some(e) = &app.editor {
                             input.show(
                                 hwnd,
@@ -299,7 +346,13 @@ fn main() {
                     } else {
                         point
                     };
-                    redraw = app.pointer(pos);
+                    if app.dragging {
+                        if msg.message == WM_MOUSEMOVE {
+                            app.drag_scale(point.0);
+                        }
+                    } else {
+                        redraw = app.pointer(pos);
+                    }
                     if msg.message == WM_MOUSEMOVE {
                         let mut event = TRACKMOUSEEVENT {
                             cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
@@ -324,7 +377,22 @@ fn main() {
                 }
                 WM_LBUTTONDOWN => {
                     down = app.hit(point);
-                    redraw = false
+                    if down == Action::Scale {
+                        SetCapture(hwnd);
+                        app.dragging = true;
+                        app.drag_scale(point.0);
+                    } else {
+                        redraw = false;
+                    }
+                }
+                WM_LBUTTONUP | DRAG_ENDED if app.dragging => {
+                    if msg.message == WM_LBUTTONUP {
+                        app.drag_scale(point.0);
+                        ReleaseCapture();
+                    }
+                    down = Action::None;
+                    app.dragging = false;
+                    app.save();
                 }
                 WM_LBUTTONUP => {
                     let a = app.hit(point);
@@ -350,7 +418,8 @@ fn main() {
                         })
                     } else if app.page == Page::Library
                         && !app.grid_focus
-                        && app.menu.is_none()
+                        && !app.menu_open()
+                        && !app.dragging
                         && !app.custom_art
                         && app.editor.is_none()
                     {
@@ -360,6 +429,8 @@ fn main() {
                         app.pointer((-1, -1));
                     }
                 }
+                GO_BACK => app.go_back(),
+                WM_SYSKEYDOWN if msg.wParam as u16 == VK_LEFT => app.go_back(),
                 WM_KEYDOWN => {
                     let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
                     keyboard(&mut app, msg.wParam as u16, ctrl);
@@ -378,9 +449,7 @@ fn main() {
                     }
                 }
                 WAKE => app.events(),
-                WM_TIMER if msg.wParam == 1 => {
-                    app.lift.retain(|_, m| m.value() > 0.);
-                }
+                WM_TIMER if msg.wParam == 1 => {}
                 WM_TIMER if msg.wParam == 2 => redraw = app.tick(),
                 CLOSE => {
                     if app.can_close() {
@@ -408,7 +477,10 @@ fn main() {
                     4,
                 );
             }
-            if animation != app.animating() {
+            if IsIconic(hwnd) != 0 {
+                slide = None;
+            }
+            if animation != (app.animating() || slide.is_some()) {
                 animation = !animation;
                 if animation {
                     SetTimer(hwnd, 1, 16, None);
@@ -428,6 +500,7 @@ fn main() {
                 frame = None;
                 app.cache.reset()
             } else if redraw {
+                dirty |= msg.message != WM_TIMER || msg.wParam != 1;
                 InvalidateRect(hwnd, null(), 0);
             }
         }

@@ -1,5 +1,6 @@
 //! Small RAII wrappers around GDI+. Coordinates are device-independent pixels.
 use crate::wide;
+mod tilt;
 use std::{
     cell::RefCell,
     collections::HashMap,
@@ -212,6 +213,7 @@ pub struct Canvas {
     bitmap: Gdi::HBITMAP,
     previous: Gdi::HGDIOBJ,
     fonts: RefCell<HashMap<(i32, i32), Gdi::HFONT>>,
+    bits: *mut u32,
     scale: f32,
     pixels: (i32, i32),
     pub w: i32,
@@ -246,14 +248,9 @@ impl Canvas {
                 },
                 ..Default::default()
             };
-            let bitmap = Gdi::CreateDIBSection(
-                dc,
-                &info,
-                Gdi::DIB_RGB_COLORS,
-                &mut null_mut(),
-                null_mut(),
-                0,
-            );
+            let mut bits = null_mut();
+            let bitmap =
+                Gdi::CreateDIBSection(dc, &info, Gdi::DIB_RGB_COLORS, &mut bits, null_mut(), 0);
             assert!(!bitmap.is_null());
             let previous = Gdi::SelectObject(dc, bitmap);
             assert_eq!(GdipCreateFromHDC(dc, &mut g), 0);
@@ -263,6 +260,7 @@ impl Canvas {
             GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
             Self {
                 g,
+                bits: bits.cast(),
                 dc,
                 bitmap,
                 previous,
@@ -533,6 +531,89 @@ impl Canvas {
             Gdi::DrawTextW(dc, wide(s).as_ptr(), -1, &mut rect, flags);
             Gdi::RestoreDC(dc, state);
             GdipReleaseDC(self.g, dc);
+        }
+    }
+}
+
+// Hold the outgoing view and a temporary composite only for the duration of
+// the slide. The destination canvas stays sharp and can be reused on each tick.
+pub struct Slide {
+    previous: Canvas,
+    buffer: Canvas,
+    start: std::time::Instant,
+    forward: bool,
+    header: i32,
+}
+impl Slide {
+    pub fn new(previous: Canvas, scale: f32, from: u8, to: u8) -> Self {
+        let (w, h) = previous.pixels;
+        let library = 2..=4;
+        let header = if library.contains(&from) && library.contains(&to) {
+            (78. * scale).round() as i32
+        } else {
+            0
+        };
+        Self {
+            previous,
+            buffer: Canvas::new(w, h, scale),
+            start: std::time::Instant::now(),
+            forward: to > from,
+            header,
+        }
+    }
+    pub fn finished(&self, next: &Canvas) -> bool {
+        self.start.elapsed().as_millis() >= 220
+            || next.pixels != self.previous.pixels
+            || next.scale != self.buffer.scale
+    }
+    pub fn present(&self, next: &Canvas, dc: HDC) {
+        let t = (self.start.elapsed().as_secs_f32() / 0.22).min(1.);
+        self.compose(next, t);
+        self.buffer.present(dc);
+    }
+    fn compose(&self, next: &Canvas, progress: f32) {
+        let (w, h) = next.pixels;
+        let t = 1. - (1. - progress).powi(3);
+        let shift = (next.scale * 36. * (1. - t)).round() as i32;
+        let x = if self.forward { shift } else { 0 };
+        let top = self.header;
+        let fade = Gdi::BLENDFUNCTION {
+            BlendOp: Gdi::AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: (t * 255.).round() as u8,
+            AlphaFormat: 0,
+        };
+        unsafe {
+            GdipFlush(next.g, FlushIntentionSync);
+            GdipFlush(self.previous.g, FlushIntentionSync);
+            let out = self.buffer.dc;
+            if top > 0 {
+                Gdi::BitBlt(out, 0, 0, w, top, next.dc, 0, 0, Gdi::SRCCOPY);
+            }
+            Gdi::BitBlt(
+                out,
+                0,
+                top,
+                w,
+                h - top,
+                self.previous.dc,
+                0,
+                top,
+                Gdi::SRCCOPY,
+            );
+            Gdi::GdiAlphaBlend(
+                out,
+                x,
+                top,
+                w - shift,
+                h - top,
+                next.dc,
+                shift - x,
+                top,
+                w - shift,
+                h - top,
+                fade,
+            );
         }
     }
 }

@@ -1,10 +1,13 @@
+mod game_menu;
+mod settings;
 use crate::{
     app::{
         Action::{self, *},
-        App, Page,
+        App, Page, Pref, Tab,
     },
     draw::*,
-    library::{now, Game},
+    editor::{self, Field},
+    library::{now, Game, Slot},
     sky,
 };
 const WHITE: Color = 0xffffffff;
@@ -99,10 +102,22 @@ pub fn render(app: &mut App, c: &Canvas) {
         hits: vec![],
     };
     c.clear(t.bg);
+    app.targets.clear();
     match app.page {
         Page::Folder | Page::Artwork => ui.setup(app),
         Page::Settings => ui.settings(app),
         Page::Library => ui.library(app),
+    }
+    if app.page == Page::Library && !app.order.is_empty() {
+        if let Some(anchor) = app.menu {
+            ui.context_menu(app, anchor)
+        }
+        if app.custom_art {
+            ui.artwork(app)
+        }
+        if app.editor.is_some() {
+            ui.editor(app)
+        }
     }
     if let Some((msg, _)) = &app.message {
         let w = (msg.chars().count() as i32 * 8 + 48).clamp(265, c.w - 60);
@@ -420,124 +435,6 @@ impl Ui<'_> {
             );
         }
     }
-    fn settings(&mut self, app: &mut App) {
-        let c = self.c;
-        let t = self.t;
-        let w = (c.w - 80).min(1080);
-        let x = (c.w - w) / 2;
-        let y = (c.h - 574).max(0) / 2 + 10;
-        self.tool(r(x, y, 40, 40), Done, LEFT, false);
-        c.label(r(x + 53, y - 5, 300, 48), "Settings", 30, t.fg, true);
-        self.button(r(x + w - 108, y, 108, 40), Done, "Done", "", true);
-        c.label(r(x, y + 68, w, 32), "Color theme", 18, t.fg, true);
-        let step = (w + 10) / 9;
-        for (i, label) in THEME_NAMES.iter().enumerate() {
-            let b = r(x + i as i32 * step, y + 113, step - 10, 82);
-            let chosen = app.cfg.theme == i;
-            self.hits.push((b, Action::Theme(i)));
-            c.fill(
-                b,
-                12,
-                if self.hover == Action::Theme(i) {
-                    t.panel
-                } else {
-                    t.surface
-                },
-            );
-            c.stroke(
-                b,
-                12,
-                if chosen { t.hot } else { t.edge },
-                if chosen { 2. } else { 1. },
-            );
-            let circle = r(b.center().0 - 14, b.y + 12, 28, 28);
-            let color = if i == 6 {
-                WHITE
-            } else if i == 8 {
-                0xff000000
-            } else {
-                PALETTES[i].1
-            };
-            c.fill(circle, 14, color);
-            c.stroke(
-                circle,
-                14,
-                if i == 8 { 0xff4b4956 } else { alpha(t.fg, 46) },
-                1.,
-            );
-            if chosen {
-                c.icon(
-                    circle,
-                    "\u{e73e}",
-                    13,
-                    if i == 6 { 0xff171526 } else { WHITE },
-                );
-            }
-            c.center(r(b.x, b.y + 43, b.w, 30), label, 14, t.fg, true);
-        }
-        let half = (w - 38) / 2;
-        c.label(r(x, y + 229, half, 29), "Game folders", 18, t.fg, true);
-        if app.cfg.folders.len() > 3 {
-            self.tool(r(x + half - 80, y + 225, 34, 33), Prev, "\u{e70e}", false);
-            self.tool(r(x + half - 40, y + 225, 34, 33), More, "\u{e70d}", false);
-        }
-        for (j, (i, path)) in app
-            .cfg
-            .folders
-            .iter()
-            .enumerate()
-            .skip(app.folders_offset)
-            .take(3)
-            .enumerate()
-        {
-            let b = r(x, y + 276 + j as i32 * 56, half, 48);
-            c.fill(b, 10, t.panel);
-            c.icon(r(x + 7, b.y, 35, b.h), FOLDER, 17, t.hot);
-            c.label(
-                r(x + 45, b.y, half - 91, b.h),
-                &path.display().to_string(),
-                14,
-                t.fg,
-                false,
-            );
-            if app.cfg.folders.len() > 1 {
-                self.tool(
-                    r(x + half - 42, b.y + 5, 36, 37),
-                    Remove(i),
-                    "\u{e74d}",
-                    false,
-                )
-            }
-        }
-        self.button(
-            r(
-                x,
-                y + 276 + app.cfg.folders.len().min(3) as i32 * 56,
-                half,
-                44,
-            ),
-            Add,
-            "Add folder",
-            "\u{e710}",
-            false,
-        );
-        c.label(
-            r(x + half + 38, y + 229, half, 29),
-            "Artwork source",
-            18,
-            t.fg,
-            true,
-        );
-        self.sources(x + half + 38, y + 276, half, app.cfg.source, true);
-        c.label(
-            r(x, y + 508, w, 30),
-            "Changes save automatically. Removing a folder keeps your games and play history.",
-            13,
-            t.soft,
-            false,
-        );
-    }
-
     fn library(&mut self, app: &mut App) {
         let c = self.c;
         let t = self.t;
@@ -546,8 +443,6 @@ impl Ui<'_> {
         c.fill(r(0, 0, w, 78), 0, t.surface);
         c.fill(r(0, 77, w, 1), 0, t.edge);
         self.brand(30, 21, false);
-        c.fill(r(166, 24, 1, 29), 0, t.edge);
-        c.label(r(190, 16, 140, 45), "Library", 18, t.fg, true);
         let search = r(
             w - (w / 3).clamp(242, 380) - 206,
             19,
@@ -637,7 +532,7 @@ impl Ui<'_> {
         c.icon(r(sort.x, sort.y, 32, sort.h), "\u{e8cb}", 15, t.soft);
         c.label(
             r(sort.x + 32, sort.y, 115, sort.h),
-            ["Name (A–Z)", "Last played", "Playtime"][app.cfg.sort],
+            ["Name (A–Z)", "Last played", "Playtime", "Sessions"][app.cfg.sort],
             14,
             t.soft,
             true,
@@ -667,6 +562,7 @@ impl Ui<'_> {
             }
         }
         if app.order.is_empty() {
+            let hidden_only = !app.games.is_empty() && app.games.iter().all(|g| g.record.hidden);
             let y = h / 2 - 22;
             c.icon(
                 r(0, y - 61, w, 56),
@@ -682,6 +578,8 @@ impl Ui<'_> {
                 r(0, y + 8, w, 45),
                 if app.busy {
                     "Finding games…"
+                } else if hidden_only {
+                    "All games are hidden"
                 } else if app.games.is_empty() {
                     "No games found"
                 } else {
@@ -692,7 +590,15 @@ impl Ui<'_> {
                 true,
             );
             if !app.busy {
-                if app.games.is_empty() {
+                if hidden_only {
+                    self.button(
+                        r(w / 2 - 102, y + 78, 204, 44),
+                        Section(Tab::Hidden),
+                        "Manage hidden games",
+                        "",
+                        true,
+                    )
+                } else if app.games.is_empty() {
                     c.center(
                         r(0, y + 58, w, 34),
                         "Select a parent folder containing games or a Steam library.",
@@ -702,7 +608,7 @@ impl Ui<'_> {
                     );
                     self.button(
                         r(w / 2 - 91, y + 112, 182, 44),
-                        Settings,
+                        Section(Tab::Folders),
                         "Manage folders",
                         "",
                         true,
@@ -729,8 +635,9 @@ impl Ui<'_> {
             app.cols = 1;
             app.row = 56;
         } else {
-            app.cols = ((w - 40) / 213).max(3) as usize;
-            app.row = ((w - 2 * pad + 22) / app.cols as i32 - 22) * 3 / 2 + 84;
+            app.cols = ((w - 40) / [213, 165, 279][app.cfg.cover_size]).max(3) as usize;
+            app.row = ((w - 2 * pad + 22) / app.cols as i32 - 22) * 3 / 2
+                + if app.cfg.hide_time { 62 } else { 84 };
         }
         app.max_scroll =
             (app.order.len().div_ceil(app.cols) as i32 * app.row - app.viewport + 12).max(0);
@@ -762,25 +669,21 @@ impl Ui<'_> {
                     r(b.x, b.y.max(top), b.w, b.h - (top - b.y).max(0)),
                     Select(i),
                 ));
+                app.targets.push((self.hits.last().unwrap().0, i));
                 if self.hover == Select(i) && i != app.selected {
                     c.fill(b, 10, t.panel)
                 }
                 let icon = r(b.x + 13, b.y + 9, 34, 34);
-                let art = g
-                    .art
-                    .icon
-                    .as_deref()
-                    .or(g.cover())
-                    .or(g.art.hero.as_deref());
+                let art = g.image(Slot::Icon).or(g.cover()).or(g.image(Slot::Banner));
                 if let Some(img) = app.cache.get(art, 72) {
                     c.image(icon, img, 7)
                 } else {
                     c.fill(icon, 8, t.panel);
-                    c.center(icon, &initials(&g.name), 14, t.hot, true)
+                    c.center(icon, &initials(g.display()), 14, t.hot, true)
                 }
                 c.label(
                     r(b.x + 57, b.y, b.w - 88, b.h),
-                    &g.name,
+                    g.display(),
                     15,
                     if app.selected == i {
                         t.fg
@@ -802,21 +705,26 @@ impl Ui<'_> {
                     pad + (j % app.cols) as i32 * step,
                     y + 7 + (j / app.cols) as i32 * app.row,
                     step - 22,
-                    app.row - 84,
+                    app.row - if app.cfg.hide_time { 62 } else { 84 },
                 );
                 if b.y + b.h + 65 < top || b.y >= h + 10 {
                     continue;
                 }
                 let amt = app.lift.get(&i).map_or(0., |m| m.value());
-                let card = b.grow((amt * 6.) as i32);
+                let card = if app.cfg.reduce_motion {
+                    b
+                } else {
+                    b.grow((amt * 6.) as i32)
+                };
                 let g = &app.games[i];
                 let area = r(
                     b.x - 6,
                     (b.y - 7).max(top),
                     b.w + 12,
-                    b.h + 66 - (top - b.y + 7).max(0),
+                    b.h + if app.cfg.hide_time { 44 } else { 66 } - (top - b.y + 7).max(0),
                 );
                 self.hits.push((area, Select(i)));
+                app.targets.push((area, i));
                 if amt > 0. {
                     for k in 1..=6 {
                         c.fill(
@@ -826,10 +734,10 @@ impl Ui<'_> {
                         )
                     }
                 }
-                if let Some(img) = app.cache.get(g.cover().or(g.art.hero.as_deref()), 432) {
+                if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), 432) {
                     c.image(card, img, 13)
                 } else {
-                    self.placeholder(card, g, &mut app.cache, false);
+                    self.placeholder(card, g, &mut app.cache, false, app.cfg.plain_covers);
                 }
                 c.stroke(
                     card,
@@ -881,7 +789,13 @@ impl Ui<'_> {
                         c.icon(button, PLAY, 22, alpha(WHITE, (amt * 255.) as u32));
                     }
                 }
-                c.label(r(b.x, b.y + b.h + 9, b.w - 29, 28), &g.name, 16, t.fg, true);
+                c.label(
+                    r(b.x, b.y + b.h + 9, b.w - 29, 28),
+                    g.display(),
+                    16,
+                    t.fg,
+                    true,
+                );
                 let fav = r(b.x + b.w - 29, b.y + b.h + 9, 30, 30);
                 if fav.y >= top {
                     self.hits.push((fav, Star(i)))
@@ -896,8 +810,11 @@ impl Ui<'_> {
                         t.soft
                     },
                 );
+                if app.cfg.hide_time {
+                    continue;
+                }
                 c.icon(r(b.x, b.y + b.h + 38, 17, 19), CLOCK, 12, t.soft);
-                let time = if g.record.sessions == 0 {
+                let time = if g.record.sessions == 0 && g.record.seconds == 0 {
                     "Not played".into()
                 } else {
                     duration(g.record.seconds)
@@ -922,7 +839,7 @@ impl Ui<'_> {
             self.detail(app, r(pane + 1, 78, w - pane - 1, h - 78), false)
         }
     }
-    fn placeholder(&self, b: R, g: &Game, cache: &mut Cache, wide: bool) {
+    fn placeholder(&self, b: R, g: &Game, cache: &mut Cache, wide: bool, plain: bool) {
         let c = self.c;
         let hash = g
             .name
@@ -941,7 +858,7 @@ impl Ui<'_> {
         let (x, y) = if wide {
             (b.x + b.w * 73 / 100, b.y + b.h * 42 / 100)
         } else {
-            (b.center().0, b.y + b.h * 40 / 100)
+            (b.center().0, b.y + b.h * if plain { 50 } else { 40 } / 100)
         };
         for k in 0..8 {
             let d = 54 + k * 21;
@@ -961,21 +878,21 @@ impl Ui<'_> {
             );
         }
         c.fill(r(x - 43, y - 43, 86, 86), 43, 0x28ffffff);
-        if let Some(img) = cache.get(g.art.icon.as_deref(), 72) {
+        if let Some(img) = cache.get(g.image(Slot::Icon), 72) {
             c.image(r(x - 28, y - 28, 56, 56), img, 10)
         } else {
             c.center(
                 r(x - 42, y - 42, 84, 84),
-                &initials(&g.name),
+                &initials(g.display()),
                 33,
                 WHITE,
                 true,
             )
         }
-        if !wide {
+        if !wide && !plain {
             c.center(
                 r(b.x + 8, b.y + b.h * 67 / 100, b.w - 16, 48),
-                &g.name,
+                g.display(),
                 20,
                 WHITE,
                 true,
@@ -993,10 +910,11 @@ impl Ui<'_> {
         let width = b.w - 68;
         let hh = (b.h * 52 / 100).min(b.h - 275).max(190);
         let hero = r(b.x, b.y, b.w, hh);
-        if let Some(img) = app.cache.get(g.art.hero.as_deref().or(g.cover()), 1440) {
+        app.targets.push((b, i));
+        if let Some(img) = app.cache.get(g.image(Slot::Banner).or(g.cover()), 1440) {
             c.image(hero, img, 0);
         } else {
-            self.placeholder(hero, g, &mut app.cache, true)
+            self.placeholder(hero, g, &mut app.cache, true, false)
         }
         c.grad(hero, 0, 0x38100523, 0x02000000, true);
         c.grad(
@@ -1028,12 +946,18 @@ impl Ui<'_> {
             "STEAM"
         };
         c.label(r(x, y - 110, width, 27), source, 13, 0xffe1d9ff, true);
-        let fs = if g.name.chars().count() > 27 || width < 625 {
+        let fs = if g.display().chars().count() > 27 || width < 625 {
             31
         } else {
             41
         };
-        c.label(r(x - 3, y - 86, width + 6, 64), &g.name, fs, WHITE, true);
+        c.label(
+            r(x - 3, y - 86, width + 6, 64),
+            g.display(),
+            fs,
+            WHITE,
+            true,
+        );
         let action_y = y + 22;
         self.button(
             r(x, action_y, 149, 48),
@@ -1052,7 +976,14 @@ impl Ui<'_> {
             r(x + width - 46, action_y, 46, 48),
             Options,
             "\u{e712}",
-            app.options,
+            app.menu.is_some(),
+        );
+        self.button(
+            r(x + 222, action_y + 2, 128, 44),
+            Artwork,
+            "Artwork",
+            "\u{eb9f}",
+            false,
         );
         let col = width / 3;
         for (j, (icon, k, v)) in [
@@ -1091,78 +1022,6 @@ impl Ui<'_> {
                 false,
             );
         }
-        if let Some(value) = &app.edit_title {
-            self.hits.clear();
-            let panel = r(c.w / 2 - 250, c.h / 2 - 139, 500, 278);
-            let x = panel.x + 30;
-            let y = panel.y + 23;
-            c.fill(r(0, 0, c.w, c.h), 0, 0xae05030e);
-            c.fill(panel, 16, mix(t.bg, t.fg, 0.055));
-            c.stroke(panel, 16, t.edge, 1.);
-            c.label(r(x, y, 440, 36), "Match artwork by title", 24, t.fg, true);
-            c.label(r(x, y + 46, 440, 26), &g.name, 15, t.soft, true);
-            let input = r(x, y + 84, 440, 44);
-            c.fill(input, 8, t.bg);
-            c.stroke(input, 8, t.hot, 1.5);
-            c.label(
-                r(x + 12, y + 84, 414, 44),
-                &if value.is_empty() {
-                    "Type a game title…".to_string()
-                } else {
-                    format!("{value}│")
-                },
-                16,
-                if value.is_empty() { t.soft } else { t.fg },
-                false,
-            );
-            c.label(
-                r(x, y + 136, 440, 28),
-                "Replaces custom covers. Leave blank to use the original title.",
-                14,
-                t.soft,
-                false,
-            );
-            self.button(r(x, y + 187, 130, 43), CancelTitle, "Cancel", "", false);
-            self.button(
-                r(x + 144, y + 187, 296, 43),
-                ApplyTitle,
-                "Find artwork",
-                "\u{e721}",
-                true,
-            );
-        } else if app.options {
-            self.hits.clear();
-            self.hits.push((r(0, 0, c.w, c.h), Options));
-            let menu_h = if app.cfg.source == 2 { 193 } else { 238 };
-            let menu = r(
-                x + width - 254,
-                (action_y + 49).min(c.h - menu_h - 12),
-                254,
-                menu_h,
-            );
-            c.fill(menu.grow(4), 15, 0x30000000);
-            c.fill(menu, 12, mix(t.bg, t.fg, 0.08));
-            c.stroke(menu, 12, t.edge, 1.);
-            for (n, (a, label, icon)) in [
-                (MatchTitle, "Match artwork by title…", "\u{e721}"),
-                (Cover, "Choose cover…", "\u{eb9f}"),
-                (Exe, "Choose executable…", "\u{e8a5}"),
-                (Explore, "Open game folder", FOLDER),
-                (Reset, "Reset game overrides", "\u{e777}"),
-            ]
-            .iter()
-            .filter(|(a, _, _)| *a != MatchTitle || app.cfg.source != 2)
-            .enumerate()
-            {
-                let row = r(menu.x + 6, menu.y + 7 + n as i32 * 45, 242, 43);
-                self.hits.push((row, *a));
-                if self.hover == *a {
-                    c.fill(row, 7, t.edge)
-                }
-                c.icon(r(row.x, row.y, 37, row.h), icon, 16, t.hot);
-                c.label(r(row.x + 39, row.y, 200, row.h), label, 14, t.fg, true);
-            }
-        }
     }
 }
 fn initials(name: &str) -> String {
@@ -1197,6 +1056,20 @@ mod tests {
         app.page = Page::Settings;
         render(&mut app, &c);
         c.png("target/settings.png");
+        let large = Canvas::new(2048, 1120, 1.25);
+        render(&mut app, &large);
+        large.png("target/wide.png");
+        for (tab, name) in [
+            (Tab::Artwork, "sources"),
+            (Tab::Library, "preferences"),
+            (Tab::Folders, "folders"),
+            (Tab::Hidden, "hidden"),
+        ] {
+            app.tab = tab;
+            render(&mut app, &c);
+            c.png(&format!("target/{name}.png"));
+        }
+        app.tab = Tab::Appearance;
         app.page = Page::Library;
         for (id, name) in [
             (1086940, "Baldur’s Gate 3"),
@@ -1229,14 +1102,55 @@ mod tests {
         app.lift.entry(2).or_default().to(1., false);
         render(&mut app, &c);
         c.png("target/grid.png");
+        app.context((305, 277));
+        assert_eq!(app.selected, 1);
+        render(&mut app, &c);
+        c.png("target/right-click.png");
+        assert!(app.hits.iter().any(|(_, a)| *a == Play(1)));
+        assert!(app.hits.iter().any(|(_, a)| *a == Artwork));
+        app.act(Artwork);
+        render(&mut app, &c);
+        for slot in [Slot::Capsule, Slot::Banner, Slot::Icon] {
+            assert!(app.hits.iter().any(|(_, a)| *a == ChooseImage(slot)));
+        }
+        app.act(CloseArtwork);
         app.cfg.list = true;
         app.focus(2, false);
         render(&mut app, &c);
         c.png("target/list.png");
-        app.act(MatchTitle);
+        app.context((43, 307));
+        assert_eq!(app.selected, 2);
+        render(&mut app, &c);
+        app.act(Dismiss);
+        render(&mut app, &c);
+        assert!(app.hits.iter().any(|(_, a)| *a == Artwork));
+        app.act(Artwork);
+        render(&mut app, &c);
+        c.png("target/art-editor.png");
+        let art = Canvas::new(480, 720, 1.);
+        art.image(r(0, 0, 480, 720), &sky::scene(), 0);
+        art.png("target/sample.png");
+        let record = &mut app.games[2].record;
+        record.cover = "target/sample.png".into();
+        record.banner = "target/sample.png".into();
+        record.icon = concat!(env!("OUT_DIR"), "/orbit.ico").into();
+        render(&mut app, &c);
+        for slot in [Slot::Capsule, Slot::Banner, Slot::Icon] {
+            assert!(app.hits.iter().any(|(_, a)| *a == ClearImage(slot)));
+        }
+        c.png("target/art-filled.png");
+        for slot in [Slot::Capsule, Slot::Banner, Slot::Icon] {
+            app.games[2].record.set_image(slot, Default::default());
+        }
+        app.act(CloseArtwork);
+        app.act(Begin(Field::Playtime));
+        render(&mut app, &c);
+        c.png("target/time-editor.png");
+        app.act(CancelEdit);
+        app.act(Begin(Field::Artwork));
         render(&mut app, &c);
         c.png("target/match.png");
-        app.act(CancelTitle);
+        app.act(CancelEdit);
         let c = Canvas::new(920, 590, 1.);
         app.cfg.theme = 6;
         app.page = Page::Settings;

@@ -20,23 +20,46 @@ On first launch or after upgrading from 0.1, choose how to get artwork. Existing
 | --- | --- |
 | Automatic (default) | Looks up game titles through Lutris for portrait covers, icons and banners. Uses the public Steam Store catalog for large banners, descriptions and missing covers. |
 | Lutris only | Looks up titles through Lutris and makes no Steam artwork requests. |
-| Offline | Disables all artwork requests. Shows generated tiles or covers you choose. |
+| Offline | Disables all artwork requests. Shows generated tiles and any custom artwork you choose. |
 
-Orbit no longer scans local images, executable icons or Steam's library cache. To choose an image yourself, use **… → Choose cover**. Portrait JPG and PNG covers work best at 2∶3. To correct a failed match, use **… → Match artwork by title** and enter the game's catalog title. This replaces any custom cover without changing the launch target. Leave the field blank to restore automatic matching.
+Orbit only reads local game images you select. To correct an online match, right-click a game, choose **Match artwork by title** and enter its catalog title. Leave the field blank to use the detected title. Changing the match preserves your custom artwork and launch target.
 
-Online lookups use a game title or Steam app ID. Orbit never sends launch paths, play history or account credentials. A title may come from the game folder name or executable filename. Matches must agree after punctuation and capitalization are normalized. Artwork availability varies by game and provider. Downloads are cached under `%LOCALAPPDATA%\OrbitLauncher\art\v2` for quick startup. Partially populated entries are retried after 24 hours. Back up `%LOCALAPPDATA%\OrbitLauncher\library.tsv` to preserve preferences and history.
+Online lookups use a game title or Steam app ID. Orbit never sends launch paths, play history or account credentials. A title may come from the game folder name or executable filename. Matches must agree after punctuation and capitalization are normalized. Artwork availability varies by game and provider. Downloads are cached under `%LOCALAPPDATA%\OrbitLauncher\art\v2` for quick startup. Partially populated entries are retried after 24 hours. Back up `library.tsv` and the `custom` folder under `%LOCALAPPDATA%\OrbitLauncher` to keep preferences, play history and imported artwork.
+
+### Custom artwork
+
+Right-click a game in Grid or List and choose **Custom artwork**, or click **Artwork** next to the star on the game details page. Select a preview or **Choose image** to open the Windows file picker.
+
+| Image | Where it appears | Suggested ratio |
+| --- | --- | --- |
+| Capsule | Grid cover | 2:3 portrait |
+| Banner | Game details | 5:2 landscape |
+| Icon | List row | 1:1 square |
+
+Orbit accepts PNG, JPEG, BMP, GIF, TIFF and ICO files up to 36 megapixels. Images are centered and cropped to fit. GIFs display as still images. Each selection saves immediately as a private copy in the `custom` folder. You can move the original. Click **Replace** to choose another image, or click the reset arrow to return just that slot to automatic artwork or a fallback.
+
+Custom artwork works offline and takes priority over downloads, including after rescanning or switching providers.
 
 ## Using the library
 
 - **Grid** lifts a cover on hover. Click the play button to launch directly, or the cover to see details.
 - **List** animates the selection between titles. The right panel shows a banner, playtime, last played and sessions, plus a description when available.
-- Click a star to favorite a game. The star above the library filters favorites. The sort button cycles through name, last played and playtime.
+- Click a star to favorite a game. The star above the library filters favorites. The sort button cycles through name, last played, playtime and sessions.
 - **Ctrl+K** focuses search. **F5** rescans. Arrow keys select a title, **Enter** launches the selection, and **Esc** backs out or clears search.
-- Choose purple, red, green, blue, pink, maroon, white, black or true-black OLED in Settings.
+- **Right-click** a game or use **…** on its details page for Play, favorites, edits, artwork, the launch target and the game folder. **F10** opens the menu for the selected game. Use the arrow keys and **Enter** to choose an action.
+- **Rename** or **F2** changes the display name used in search and sorting. The name on disk and online artwork lookup stay the same. Save a blank name to restore the detected name.
+- **Hide from library** puts unwanted games or utilities in **Settings → Hidden games**. Restore them there with their play history and artwork intact.
+- **Reset overrides** asks for confirmation, then restores the detected name, executable and automatic artwork. Favorites and play history are preserved.
+
+### Settings
+
+Changes save automatically. **Appearance** has nine theme previews, three grid cover sizes, reduced motion and simpler placeholder covers. **Library** controls the layout, sorting, favorites first, grid playtime, starting maximized, minimizing on launch and restoring Orbit when the last game exits. The other tabs manage game folders, artwork sources and hidden games.
 
 ### Playtime
 
 Playtime starts with sessions launched through Orbit. Steam games use Steam's launch protocol and running status. A standalone game is tracked by its selected executable. If a bootstrapper exits as soon as the real game opens, choose the actual game executable instead. Orbit checks active sessions once a second, saves every 30 seconds, and records the final duration on exit. Minimize Orbit to keep tracking. Closing it ends tracking and leaves running games alone. Orbit does not import historical Steam hours.
+
+To correct your totals, close the game and choose **Edit playtime** or **Edit sessions** from the game menu. Use `12:30` or `12.5` for twelve and a half hours, or `12:30:15` for second precision. Sessions are a whole-number count. Editing one total preserves the other and the last-played date. New launches add to the saved totals.
 
 ## Rendering
 

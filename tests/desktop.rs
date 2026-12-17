@@ -8,6 +8,65 @@ use windows_sys::Win32::{
     System::Threading::GetProcessTimes,
     UI::{HiDpi::*, WindowsAndMessaging::*},
 };
+// Only touch controls owned by the new, isolated Orbit process.
+unsafe fn choose_fixture(
+    window: windows_sys::Win32::Foundation::HWND,
+    pid: u32,
+    image: &std::path::Path,
+) -> bool {
+    let file: Vec<_> = image
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    for _ in 0..50 {
+        thread::sleep(Duration::from_millis(100));
+        let dialog = GetLastActivePopup(window);
+        if dialog == window || dialog.is_null() {
+            continue;
+        }
+        let mut owner = 0;
+        let tid = GetWindowThreadProcessId(dialog, &mut owner);
+        if pid != owner {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info) == 0 || IsChild(dialog, info.hwndFocus) == 0 {
+            continue;
+        }
+        let mut name = [0u16; 100];
+        let len = GetClassNameW(info.hwndFocus, name.as_mut_ptr(), 100);
+        if !String::from_utf16_lossy(&name[..len as usize]).eq_ignore_ascii_case("edit") {
+            continue;
+        }
+        thread::sleep(Duration::from_millis(650));
+        if SendMessageW(info.hwndFocus, WM_SETTEXT, 0, file.as_ptr() as isize) == 0 {
+            return false;
+        }
+        let button = GetDlgItem(dialog, 1);
+        thread::sleep(Duration::from_millis(200));
+        if button.is_null()
+            || SendMessageW(info.hwndFocus, WM_GETTEXTLENGTH, 0, 0) as usize != file.len() - 1
+        {
+            return false;
+        }
+        PostMessageW(button, BM_CLICK, 0, 0);
+        for _ in 0..40 {
+            thread::sleep(Duration::from_millis(100));
+            if IsWindowVisible(dialog) == 0 {
+                return true;
+            }
+        }
+        println!("File picker still open");
+        return false;
+    }
+    println!("File picker was not focused.");
+    false
+}
 fn cpu_time(process: &std::process::Child) -> u64 {
     unsafe {
         let mut k = FILETIME::default();
@@ -100,8 +159,73 @@ fn self_contained_desktop() {
                 info.WorkingSetSize as f64 / 1048576.
             );
         }
+        let edit = |row: f32, value: &str| {
+            PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
+            wait(250);
+            let top = 205.0_f32.min(rect.bottom as f32 / scale - 453.);
+            click(155., top + row);
+            wait(250);
+            let class: Vec<_> = "EDIT".encode_utf16().chain([0]).collect();
+            let input = FindWindowExW(window, null_mut(), class.as_ptr(), null_mut());
+            if input.is_null() {
+                PostMessageW(window, WM_CLOSE, 0, 0);
+                panic!("Missing edit box on menu row at {row}");
+            }
+            for c in value.encode_utf16() {
+                PostMessageW(input, WM_CHAR, c as usize, 0);
+            }
+            PostMessageW(input, WM_KEYDOWN, 13, 0);
+            wait(200);
+        };
+        edit(148., "New title");
+        edit(184., "1:05");
+        let icon = dir.join("Art fixture.ico");
+        fs::write(
+            &icon,
+            include_bytes!(concat!(env!("OUT_DIR"), "/orbit.ico")),
+        )
+        .unwrap();
+        let cx = rect.right as f32 / scale / 2.;
+        let cy = rect.bottom as f32 / scale / 2.;
+        // Open artwork from the grid menu, then choose an icon.
+        PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
+        wait(250);
+        click(155., 205.0_f32.min(2. * cy - 453.) + 265.);
+        wait(250);
+        click(cx + 270., cy + 172.);
+        if !choose_fixture(window, pid, &icon) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("Could not use the icon picker");
+        }
+        wait(400);
+        click(cx + 315., cy - 213.);
+        wait(250);
+        // Open the focused game and use its Artwork button for the capsule.
+        click(64., 205.);
+        wait(250);
+        let height = 2. * cy - 78.;
+        click(320., 124. + (height * 0.52).min(height - 275.));
+        wait(250);
+        click(cx - 275., cy + 212.);
+        if !choose_fixture(window, pid, &icon) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("Could not use the capsule picker");
+        }
+        wait(400);
+        click(cx + 270., cy + 91.);
+        if !choose_fixture(window, pid, &icon) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("Could not use the banner picker");
+        }
+        wait(400);
+        PostMessageW(window, WM_KEYDOWN, 27, 0);
+        wait(250);
         click(rect.right as f32 / scale - 160., 39.);
         wait(420);
+        edit(220., "8");
         PostMessageW(window, WM_KEYDOWN, 13, 0);
         wait(3650);
         PostMessageW(window, WM_CLOSE, 0, 0);
@@ -127,8 +251,22 @@ fn self_contained_desktop() {
         .find(|l| l.starts_with("game\t"))
         .expect("No session recorded");
     let fields: Vec<_> = row.split('\t').collect();
-    assert_eq!(fields[4], "1");
-    assert!((2..=4).contains(&fields[2].parse::<u32>().unwrap()));
-    println!("Recorded {} seconds for a 2.3 second process", fields[2]);
+    assert_eq!(fields[9], "New title");
+    assert_eq!(fields[4], "9");
+    assert_ne!(fields[6], fields[12]);
+    assert_ne!(fields[6], fields[11]);
+    assert_ne!(fields[11], fields[12]);
+    for i in [6, 11, 12] {
+        assert_eq!(
+            fs::read(fields[i]).unwrap(),
+            fs::read(dir.join("Art fixture.ico")).unwrap()
+        );
+    }
+    let seconds = fields[2].parse::<u32>().unwrap();
+    assert!((3902..=3904).contains(&seconds), "Saved {seconds} seconds");
+    println!(
+        "Recorded {} seconds for a 2.3 second process after editing playtime and sessions",
+        seconds - 3900
+    );
     fs::remove_dir_all(&dir).unwrap();
 }

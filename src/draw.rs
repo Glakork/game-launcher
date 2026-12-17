@@ -292,7 +292,11 @@ impl Canvas {
     }
     #[cfg(test)]
     pub fn png(&self, path: &str) {
-        let guid = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+        self.save_fixture(path, 0x557cf406_1a04_11d3_9a73_0000f81ef32e)
+    }
+    #[cfg(test)]
+    pub fn save_fixture(&self, path: &str, format: u128) {
+        let guid = windows_sys::core::GUID::from_u128(format);
         unsafe {
             GdipFlush(self.g, FlushIntentionSync);
             Gdi::GdiFlush();
@@ -341,6 +345,31 @@ impl Canvas {
             GdipSetPenEndCap(pen, LineCapRound);
             GdipDrawLineI(self.g, pen, start.0, start.1, end.0, end.1);
             GdipDeletePen(pen);
+        }
+    }
+    pub fn ring(&self, orb: R, angle: f32, front: bool, color: Color, size: f32) {
+        let (x, y) = orb.center();
+        let rx = orb.w as f32 * 0.74;
+        let ry = orb.h as f32 * 0.135;
+        unsafe {
+            let mut state = 0;
+            let mut pen = null_mut();
+            GdipSaveGraphics(self.g, &mut state);
+            GdipTranslateWorldTransform(self.g, x as f32, y as f32, MatrixOrderPrepend);
+            GdipRotateWorldTransform(self.g, angle, MatrixOrderPrepend);
+            GdipCreatePen1(color, size, UnitPixel, &mut pen);
+            GdipDrawArc(
+                self.g,
+                pen,
+                -rx,
+                -ry,
+                2. * rx,
+                2. * ry,
+                if front { 0. } else { 180. },
+                180.,
+            );
+            GdipDeletePen(pen);
+            GdipRestoreGraphics(self.g, state);
         }
     }
     pub fn grad(&self, b: R, rad: i32, from: Color, to: Color, horizontal: bool) {

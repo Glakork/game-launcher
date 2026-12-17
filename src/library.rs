@@ -26,8 +26,12 @@ pub struct Record {
     pub sessions: u32,
     pub star: bool,
     pub cover: PathBuf,
+    pub banner: PathBuf,
+    pub icon: PathBuf,
     pub exe: PathBuf,
     pub artwork_title: String,
+    pub alias: String,
+    pub hidden: bool,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -38,6 +42,14 @@ pub struct Config {
     pub review_art: bool,
     pub list: bool,
     pub sort: usize,
+    pub cover_size: usize,
+    pub favorites_first: bool,
+    pub reduce_motion: bool,
+    pub hide_time: bool,
+    pub minimize: bool,
+    pub restore: bool,
+    pub maximize: bool,
+    pub plain_covers: bool,
     pub records: BTreeMap<String, Record>,
 }
 
@@ -62,7 +74,17 @@ impl Config {
                         }
                     };
                     cfg.list = *l == "1";
-                    cfg.sort = o.parse::<usize>().unwrap_or(0).min(2);
+                    cfg.sort = o.parse::<usize>().unwrap_or(0).min(3);
+                }
+                ["view", size, flags @ ..] => {
+                    cfg.cover_size = size.parse::<usize>().unwrap_or(0).min(2);
+                    cfg.favorites_first = flags.contains(&"favorites");
+                    cfg.reduce_motion = flags.contains(&"motion");
+                    cfg.hide_time = flags.contains(&"time");
+                    cfg.minimize = flags.contains(&"minimize");
+                    cfg.restore = flags.contains(&"restore");
+                    cfg.maximize = flags.contains(&"maximize");
+                    cfg.plain_covers = flags.contains(&"plain");
                 }
                 ["root", p] if !p.is_empty() => cfg.folders.push(p.into()),
                 ["game", key, secs, last, count, star, cover, exe, extra @ ..] => {
@@ -76,6 +98,10 @@ impl Config {
                             cover: cover.into(),
                             exe: exe.into(),
                             artwork_title: extra.first().copied().unwrap_or_default().to_string(),
+                            alias: extra.get(1).copied().unwrap_or_default().to_string(),
+                            hidden: extra.get(2) == Some(&"1"),
+                            banner: extra.get(3).copied().unwrap_or_default().into(),
+                            icon: extra.get(4).copied().unwrap_or_default().into(),
                         },
                     );
                 }
@@ -100,20 +126,39 @@ impl Config {
             self.list as u8,
             self.sort
         )?;
+        write!(f, "view\t{}", self.cover_size)?;
+        for (enabled, name) in [
+            (self.favorites_first, "favorites"),
+            (self.reduce_motion, "motion"),
+            (self.hide_time, "time"),
+            (self.minimize, "minimize"),
+            (self.restore, "restore"),
+            (self.maximize, "maximize"),
+            (self.plain_covers, "plain"),
+        ] {
+            if enabled {
+                write!(f, "\t{name}")?;
+            }
+        }
+        writeln!(f)?;
         for p in &self.folders {
             writeln!(f, "root\t{}", p.display())?;
         }
         for (k, r) in &self.records {
             writeln!(
                 f,
-                "game\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "game\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.seconds,
                 r.last,
                 r.sessions,
                 r.star as u8,
                 r.cover.display(),
                 r.exe.display(),
-                r.artwork_title
+                r.artwork_title,
+                r.alias,
+                r.hidden as u8,
+                r.banner.display(),
+                r.icon.display()
             )?;
         }
         f.sync_all()?;
@@ -140,13 +185,49 @@ pub struct Game {
     pub record: Record,
 }
 
-impl Game {
-    pub fn cover(&self) -> Option<&Path> {
-        if self.record.cover.as_os_str().is_empty() {
-            self.art.cover.as_deref()
-        } else {
-            Some(&self.record.cover)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Slot {
+    Capsule,
+    Banner,
+    Icon,
+}
+impl Record {
+    pub fn image(&self, slot: Slot) -> &Path {
+        match slot {
+            Slot::Capsule => &self.cover,
+            Slot::Banner => &self.banner,
+            Slot::Icon => &self.icon,
         }
+    }
+    pub fn set_image(&mut self, slot: Slot, p: PathBuf) {
+        match slot {
+            Slot::Capsule => self.cover = p,
+            Slot::Banner => self.banner = p,
+            Slot::Icon => self.icon = p,
+        }
+    }
+}
+impl Game {
+    pub fn display(&self) -> &str {
+        if self.record.alias.is_empty() {
+            &self.name
+        } else {
+            &self.record.alias
+        }
+    }
+    pub fn image(&self, slot: Slot) -> Option<&Path> {
+        let custom = self.record.image(slot);
+        if !custom.as_os_str().is_empty() {
+            return Some(custom);
+        }
+        match slot {
+            Slot::Capsule => self.art.cover.as_deref(),
+            Slot::Banner => self.art.hero.as_deref(),
+            Slot::Icon => self.art.icon.as_deref(),
+        }
+    }
+    pub fn cover(&self) -> Option<&Path> {
+        self.image(Slot::Capsule)
     }
     pub fn target(&self) -> Option<&Path> {
         if !self.record.exe.as_os_str().is_empty() {

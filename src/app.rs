@@ -1,6 +1,7 @@
 use crate::{
     draw::{Cache, R},
-    library::{self, now, Art, Config, Game},
+    editor::{Editor, Field},
+    library::{self, now, Art, Config, Game, Slot},
     platform::{self, Pick},
     store, wide,
 };
@@ -18,6 +19,24 @@ use std::{
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 pub const WAKE: u32 = WM_APP + 1;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tab {
+    Appearance,
+    Library,
+    Folders,
+    Artwork,
+    Hidden,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pref {
+    Favorites,
+    Motion,
+    Time,
+    Minimize,
+    Restore,
+    Maximize,
+    Plain,
+}
 #[derive(Copy, Clone, PartialEq, Eq, Debug, Default)]
 pub enum Action {
     #[default]
@@ -44,10 +63,20 @@ pub enum Action {
     Play(usize),
     Star(usize),
     Options,
-    MatchTitle,
-    ApplyTitle,
-    CancelTitle,
-    Cover,
+    Begin(Field),
+    SaveEdit,
+    CancelEdit,
+    Dismiss,
+    Section(Tab),
+    Toggle(Pref),
+    SetSort(usize),
+    Size(usize),
+    Hide(usize),
+    OpenRoot(usize),
+    Artwork,
+    CloseArtwork,
+    ChooseImage(Slot),
+    ClearImage(Slot),
     Exe,
     Reset,
     Explore,
@@ -123,10 +152,14 @@ pub struct App {
     pub cache: Cache,
     pub grid_focus: bool,
     pub starred: bool,
-    pub options: bool,
+    pub menu: Option<(i32, i32)>,
+    pub targets: Vec<(R, usize)>,
+    pub tab: Tab,
+    pub page_rows: usize,
     pub query: String,
     pub typing: bool,
-    pub edit_title: Option<String>,
+    pub editor: Option<Editor>,
+    pub custom_art: bool,
     pub folders_offset: usize,
     pub busy: bool,
     pub online: bool,
@@ -169,10 +202,14 @@ impl App {
             cache: Cache::default(),
             grid_focus: false,
             starred: false,
-            options: false,
+            menu: None,
+            targets: vec![],
+            tab: Tab::Appearance,
+            page_rows: 3,
             query: String::new(),
             typing: false,
-            edit_title: None,
+            editor: None,
+            custom_art: false,
             folders_offset: 0,
             busy: false,
             online: false,
@@ -222,6 +259,9 @@ impl App {
                     if !active() {
                         return;
                     }
+                    if game.record.hidden {
+                        continue;
+                    }
                     let dir = store::cache_dir(game, cfg.source);
                     game.art = store::cached(&dir);
                     if store::needs_lookup(&dir, &game.art) {
@@ -267,6 +307,14 @@ impl App {
                     for g in &mut games {
                         g.record = self.cfg.records.get(&g.key).cloned().unwrap_or_default()
                     }
+                    if self.editor.is_some() || self.menu.is_some() || self.custom_art {
+                        self.keep = self.games.get(self.selected).map(|g| g.key.clone());
+                        if !games.iter().any(|g| Some(&g.key) == self.keep.as_ref()) {
+                            self.editor = None;
+                            self.menu = None;
+                            self.custom_art = false;
+                        }
+                    }
                     self.games = games;
                     self.selected = self
                         .games
@@ -302,19 +350,26 @@ impl App {
         self.order = (0..self.games.len())
             .filter(|&i| {
                 let g = &self.games[i];
-                (!self.starred || g.record.star) && g.name.to_lowercase().contains(&search)
+                !g.record.hidden
+                    && (!self.starred || g.record.star)
+                    && g.display().to_lowercase().contains(&search)
             })
             .collect();
-        if self.cfg.sort != 0 {
-            self.order.sort_by_key(|&i| {
-                let rec = &self.games[i].record;
-                std::cmp::Reverse(if self.cfg.sort == 1 {
-                    rec.last
-                } else {
-                    rec.seconds
-                })
-            });
-        }
+        self.order.sort_by_cached_key(|&i| {
+            let g = &self.games[i];
+            let rec = &g.record;
+            let metric = match self.cfg.sort {
+                1 => rec.last,
+                2 => rec.seconds,
+                3 => rec.sessions as u64,
+                _ => 0,
+            };
+            (
+                self.cfg.favorites_first && !rec.star,
+                std::cmp::Reverse(metric),
+                g.display().to_lowercase(),
+            )
+        });
         self.scroll = 0;
         if !self.order.contains(&self.selected) {
             self.selected = self.order.first().copied().unwrap_or(0);
@@ -329,7 +384,8 @@ impl App {
             .iter()
             .position(|&idx| idx == i)
             .unwrap_or_default();
-        self.highlight.to(pos as f32, animate);
+        self.highlight
+            .to(pos as f32, animate && !self.cfg.reduce_motion);
         if self.cfg.list || !self.grid_focus {
             let top = pos as i32 / self.cols.max(1) as i32 * self.row;
             if top < self.scroll {
@@ -372,13 +428,22 @@ impl App {
         if !self.cfg.list
             && !self.grid_focus
             && self.page == Page::Library
+            && self.menu.is_none()
+            && !self.custom_art
+            && self.editor.is_none()
             && card(next) != card(self.hover)
         {
             if let Some(i) = card(self.hover) {
-                self.lift.entry(i).or_default().to(0., true)
+                self.lift
+                    .entry(i)
+                    .or_default()
+                    .to(0., !self.cfg.reduce_motion)
             }
             if let Some(i) = card(next) {
-                self.lift.entry(i).or_default().to(1., true)
+                self.lift
+                    .entry(i)
+                    .or_default()
+                    .to(1., !self.cfg.reduce_motion)
             }
         }
         self.hover = next;
@@ -452,6 +517,11 @@ impl App {
         let rec = self.cfg.records.entry(key.to_string()).or_default();
         rec.sessions = rec.sessions.saturating_add(1);
         rec.last = now();
+        if self.cfg.minimize && !self.hwnd.is_null() {
+            unsafe {
+                ShowWindow(self.hwnd, SW_MINIMIZE);
+            }
+        }
         if let Some(g) = self.games.iter_mut().find(|g| g.key == key) {
             g.record = rec.clone()
         }
@@ -517,6 +587,15 @@ impl App {
             for k in ended {
                 self.sessions.remove(&k);
             }
+            if self.sessions.is_empty()
+                && self.cfg.restore
+                && !self.hwnd.is_null()
+                && unsafe { IsIconic(self.hwnd) != 0 }
+            {
+                unsafe {
+                    ShowWindow(self.hwnd, SW_RESTORE);
+                }
+            }
             if self.cfg.sort != 0 {
                 self.reorder()
             }
@@ -550,11 +629,9 @@ impl App {
         };
         match act {
             Action::Star(_) => g.record.star = !g.record.star,
-            Action::Cover => {
-                if let Some(path) = platform::pick(self.hwnd, Pick::Cover) {
-                    g.record.cover = path;
-                    self.cache.reset()
-                }
+            Action::ClearImage(slot) => {
+                g.record.set_image(slot, PathBuf::new());
+                self.cache.reset()
             }
             Action::Exe => {
                 if let Some(path) = platform::pick(self.hwnd, Pick::Exe) {
@@ -562,9 +639,21 @@ impl App {
                 }
             }
             Action::Reset => {
+                let answer = unsafe {
+                    MessageBoxW(self.hwnd,
+                        wide("Reset the display name, launch target, artwork match and custom images? Your favorites and play history will stay the same.").as_ptr(),
+                        wide("Reset game overrides").as_ptr(), MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2)
+                };
+                if answer != IDYES {
+                    return;
+                }
+                g.record.alias.clear();
                 g.record.exe.clear();
                 g.record.artwork_title.clear();
                 g.record.cover.clear();
+                g.record.icon.clear();
+                g.record.banner.clear();
+                self.cache.reset();
             }
             _ => return,
         }
@@ -573,15 +662,217 @@ impl App {
         if act == Action::Reset {
             self.scan()
         }
-        if self.starred && matches!(act, Action::Star(_)) {
+        if (self.starred || self.cfg.favorites_first) && matches!(act, Action::Star(_)) {
             self.reorder()
         }
+    }
+    pub fn import_image(&mut self, slot: Slot, path: &std::path::Path) {
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let Some(g) = self.games.get_mut(self.selected) else {
+            return;
+        };
+        self.cache.reset();
+        if self.cache.get(Some(path), 96).is_none() {
+            self.notify("Could not open image. Try a PNG or JPEG under 36 megapixels.");
+            return;
+        }
+        let mut key = DefaultHasher::new();
+        (&g.key, slot).hash(&mut key);
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if !matches!(
+            ext.as_str(),
+            "jpg" | "jpeg" | "jfif" | "png" | "bmp" | "gif" | "tif" | "tiff" | "ico"
+        ) {
+            self.notify("Choose a PNG, JPEG, BMP, GIF, TIFF or ICO image.");
+            return;
+        }
+        let folder = self.file.parent().unwrap().join("custom");
+        let dest = folder.join(format!("{:016x}.{ext}", key.finish()));
+        if path != dest {
+            let tmp = dest.with_extension("part");
+            let result = std::fs::create_dir_all(folder)
+                .and_then(|_| std::fs::copy(path, &tmp))
+                .and_then(|_| std::fs::rename(&tmp, &dest));
+            if let Err(e) = result {
+                self.notify(format!("Could not save artwork • {e}"));
+                return;
+            }
+        }
+        g.record.set_image(slot, dest);
+        self.cfg.records.insert(g.key.clone(), g.record.clone());
+        self.cache.reset();
+        self.save();
+    }
+    pub fn context(&mut self, p: (i32, i32)) {
+        if self.page != Page::Library || self.editor.is_some() || self.custom_art {
+            return;
+        }
+        let hit = self
+            .targets
+            .iter()
+            .rev()
+            .find(|(b, _)| b.contains(p))
+            .map(|(_, i)| *i);
+        self.menu = None;
+        if let Some(i) = hit.filter(|&i| self.order.contains(&i)) {
+            self.selected = i;
+            if self.cfg.list {
+                self.focus(i, true)
+            }
+            self.open_menu(p);
+        }
+    }
+    fn open_menu(&mut self, p: (i32, i32)) {
+        if self.order.is_empty() {
+            return;
+        }
+        self.typing = false;
+        self.hover = Action::None;
+        self.lift.clear();
+        self.menu = Some(p);
+    }
+    pub fn menu_key(&mut self, step: i32) {
+        let choices: Vec<_> = self
+            .hits
+            .iter()
+            .map(|x| x.1)
+            .filter(|a| !matches!(a, Action::Dismiss | Action::None))
+            .collect();
+        if choices.is_empty() {
+            return;
+        }
+        let n = choices.len() as i32;
+        let index = choices
+            .iter()
+            .position(|a| *a == self.hover)
+            .map_or(if step > 0 { 0 } else { n - 1 }, |i| {
+                (i as i32 + step).rem_euclid(n)
+            });
+        self.hover = choices[index as usize];
+    }
+    fn apply_edit(&mut self) {
+        let Some(editor) = self.editor.as_mut() else {
+            return;
+        };
+        let Some(g) = self.games.get_mut(self.selected) else {
+            return;
+        };
+        if let Err(e) = editor.apply(g) {
+            editor.error = Some(e);
+            return;
+        }
+        let field = editor.field;
+        self.cfg.records.insert(g.key.clone(), g.record.clone());
+        self.editor = None;
+        self.save();
+        if field == Field::Artwork {
+            self.scan()
+        } else {
+            self.reorder()
+        }
+    }
+    pub fn hidden(&self) -> Vec<usize> {
+        let mut games: Vec<_> = self
+            .games
+            .iter()
+            .enumerate()
+            .filter(|(_, g)| g.record.hidden)
+            .map(|(i, _)| i)
+            .collect();
+        games.sort_by_cached_key(|&i| self.games[i].display().to_lowercase());
+        games
+    }
+    fn toggle(&mut self, pref: Pref) {
+        let c = &mut self.cfg;
+        let flag = match pref {
+            Pref::Favorites => &mut c.favorites_first,
+            Pref::Motion => &mut c.reduce_motion,
+            Pref::Time => &mut c.hide_time,
+            Pref::Minimize => &mut c.minimize,
+            Pref::Restore => &mut c.restore,
+            Pref::Maximize => &mut c.maximize,
+            Pref::Plain => &mut c.plain_covers,
+        };
+        *flag = !*flag;
+        if pref == Pref::Favorites {
+            self.reorder()
+        }
+        self.save();
     }
     pub fn act(&mut self, a: Action) {
         use Action::*;
         self.typing = a == Search;
-        self.options = a == Options && !self.options;
+        self.menu = Option::None;
         match a {
+            Options => {
+                let p = self
+                    .hits
+                    .iter()
+                    .find(|(_, a)| *a == Options)
+                    .map(|(b, _)| (b.x + b.w - 276, b.y + b.h + 3))
+                    .or_else(|| {
+                        self.targets
+                            .iter()
+                            .find(|(_, i)| *i == self.selected)
+                            .map(|(b, _)| b.center())
+                    })
+                    .unwrap_or((36, 110));
+                self.open_menu(p);
+            }
+            Begin(field) if self.selected < self.games.len() => {
+                if matches!(field, Field::Playtime | Field::Sessions)
+                    && self.status(self.selected).is_some()
+                {
+                    self.notify("Close the game before editing its play history.");
+                } else {
+                    self.editor = Some(Editor::new(field, &self.games[self.selected]))
+                }
+            }
+            CancelEdit => self.editor = Option::None,
+            SaveEdit => self.apply_edit(),
+            Toggle(pref) => self.toggle(pref),
+            Size(n) => {
+                self.cfg.cover_size = n;
+                self.scroll = 0;
+                self.save()
+            }
+            SetSort(n) => {
+                self.cfg.sort = n;
+                self.reorder();
+                self.save()
+            }
+            Section(tab) => {
+                self.page = Page::Settings;
+                self.tab = tab;
+                self.folders_offset = 0;
+            }
+            OpenRoot(i) => {
+                if let Some(p) = self.cfg.folders.get(i) {
+                    platform::open(&p.to_string_lossy());
+                }
+            }
+            Hide(i) if i < self.games.len() => {
+                let g = &mut self.games[i];
+                let hidden = !g.record.hidden;
+                g.record.hidden = hidden;
+                self.cfg.records.insert(g.key.clone(), g.record.clone());
+                self.save();
+                self.reorder();
+                if hidden {
+                    self.notify("Game hidden. Restore it in Settings › Hidden games.")
+                } else {
+                    self.folders_offset = self
+                        .folders_offset
+                        .min(self.hidden().len().saturating_sub(self.page_rows));
+                    if self.cfg.source != 2 {
+                        self.scan()
+                    }
+                }
+            }
             PickFolder | Add => {
                 if let Some(p) = platform::pick(self.hwnd, Pick::Folder) {
                     if a == PickFolder {
@@ -591,7 +882,7 @@ impl App {
                             .eq_ignore_ascii_case(&p.to_string_lossy())
                     }) {
                         self.cfg.folders.push(p);
-                        self.folders_offset = self.cfg.folders.len().saturating_sub(3);
+                        self.folders_offset = self.cfg.folders.len().saturating_sub(self.page_rows);
                         self.save();
                         self.scan();
                     } else {
@@ -614,7 +905,11 @@ impl App {
                     self.scan()
                 }
             }
-            Settings => self.page = Page::Settings,
+            Settings => {
+                self.page = Page::Settings;
+                self.tab = Tab::Appearance;
+                self.folders_offset = 0;
+            }
             Done => self.page = Page::Library,
             Theme(n) => {
                 self.cfg.theme = n;
@@ -624,14 +919,19 @@ impl App {
                 self.cfg.folders.remove(i);
                 self.folders_offset = self
                     .folders_offset
-                    .min(self.cfg.folders.len().saturating_sub(3));
+                    .min(self.cfg.folders.len().saturating_sub(self.page_rows));
                 self.save();
                 self.scan()
             }
             Prev => self.folders_offset = self.folders_offset.saturating_sub(1),
             More => {
+                let count = if self.tab == Tab::Hidden {
+                    self.hidden().len()
+                } else {
+                    self.cfg.folders.len()
+                };
                 self.folders_offset =
-                    (self.folders_offset + 1).min(self.cfg.folders.len().saturating_sub(3))
+                    (self.folders_offset + 1).min(count.saturating_sub(self.page_rows));
             }
             List(v) => {
                 self.cfg.list = v;
@@ -658,7 +958,7 @@ impl App {
                 self.reorder()
             }
             Sort => {
-                self.cfg.sort = (self.cfg.sort + 1) % 3;
+                self.cfg.sort = (self.cfg.sort + 1) % 4;
                 self.reorder();
                 self.save()
             }
@@ -669,24 +969,14 @@ impl App {
             }
             Play(i) => self.launch(i),
             Star(i) => self.edit(i, a),
-            MatchTitle if self.cfg.source != 2 => {
-                if let Some(g) = self.games.get(self.selected) {
-                    self.edit_title = Some(g.record.artwork_title.clone())
+            Artwork => self.custom_art = true,
+            CloseArtwork => self.custom_art = false,
+            ChooseImage(slot) => {
+                if let Some(p) = platform::pick(self.hwnd, Pick::Image(slot)) {
+                    self.import_image(slot, &p)
                 }
             }
-            CancelTitle => self.edit_title = Option::None,
-            ApplyTitle => {
-                if let (Some(g), Some(value)) =
-                    (self.games.get_mut(self.selected), self.edit_title.take())
-                {
-                    g.record.artwork_title = value.trim().to_string();
-                    g.record.cover.clear();
-                    self.cfg.records.insert(g.key.clone(), g.record.clone());
-                    self.save();
-                    self.scan();
-                }
-            }
-            Cover | Exe | Reset => self.edit(self.selected, a),
+            ClearImage(_) | Exe | Reset => self.edit(self.selected, a),
             Explore => {
                 if let Some(g) = self.games.get(self.selected) {
                     platform::open(&g.dir.to_string_lossy());
@@ -703,6 +993,140 @@ impl App {
 mod tests {
     use super::*;
     use std::ptr::null_mut;
+    #[test]
+    fn preserves_edits_preferences_and_history() {
+        let file = std::env::temp_dir().join(format!("orbit-edit-{}.tsv", std::process::id()));
+        std::fs::write(
+            &file,
+            "prefs\t0\toffline\t0\t0\ngame\tdemo\t67\t42\t3\t1\tcover.png\tgame.exe\tMatch\n",
+        )
+        .unwrap();
+        let mut app = App::new(null_mut(), Config::load(&file).unwrap());
+        app.page = Page::Library;
+        app.file = file.clone();
+        app.games.push(Game {
+            key: "demo".into(),
+            name: "Demo".into(),
+            record: app.cfg.records["demo"].clone(),
+            ..Default::default()
+        });
+        app.reorder();
+        app.act(Action::Begin(Field::Name));
+        app.editor.as_mut().unwrap().value = "  Game № 1  ".into();
+        app.act(Action::SaveEdit);
+        app.act(Action::Begin(Field::Playtime));
+        app.editor.as_mut().unwrap().value = "1:65".into();
+        app.act(Action::SaveEdit);
+        assert!(app.editor.as_ref().unwrap().error.is_some());
+        assert_eq!(app.games[0].record.seconds, 67);
+        app.editor.as_mut().unwrap().value = "12:30".into();
+        app.act(Action::SaveEdit);
+        assert_eq!(app.games[0].record.sessions, 3);
+        app.act(Action::Begin(Field::Sessions));
+        app.editor.as_mut().unwrap().value = "5".into();
+        app.act(Action::SaveEdit);
+        let g = &app.games[0];
+        assert_eq!(g.display(), "Game № 1");
+        assert_eq!(g.record.artwork_title, "Match");
+        assert_eq!(g.name, "Demo");
+        assert_eq!(g.record.seconds, 45000);
+        assert_eq!(g.record.sessions, 5);
+        assert_eq!(g.record.last, 42);
+        assert_eq!(g.target().unwrap(), std::path::Path::new("game.exe"));
+        assert_eq!(g.cover().unwrap(), std::path::Path::new("cover.png"));
+        app.query = "№ 1".into();
+        app.act(Action::Hide(0));
+        assert!(app.order.is_empty());
+        assert_eq!(app.hidden(), vec![0]);
+        app.act(Action::Settings);
+        for option in [
+            Pref::Motion,
+            Pref::Time,
+            Pref::Plain,
+            Pref::Maximize,
+            Pref::Minimize,
+            Pref::Restore,
+            Pref::Favorites,
+        ] {
+            app.act(Action::Toggle(option));
+        }
+        app.act(Action::SetSort(3));
+        app.act(Action::Size(2));
+        assert_eq!(Config::load(&file).unwrap(), app.cfg);
+        app.act(Action::Hide(0));
+        assert_eq!(app.order, vec![0]);
+        assert_eq!(
+            Config::load(&file).unwrap().records["demo"],
+            app.games[0].record
+        );
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn imports_replaces_and_resets_independent_artwork() {
+        use crate::draw::{Canvas, Engine};
+        use std::fs;
+        let _engine = Engine::start();
+        let dir = std::env::temp_dir().join(format!("orbit-art-{}-{}", std::process::id(), now()));
+        fs::create_dir(&dir).unwrap();
+        let mut app = App::new(null_mut(), Config::default());
+        app.file = dir.join("library.tsv");
+        let mut game = Game {
+            key: "test".into(),
+            ..Default::default()
+        };
+        game.art.hero = Some("auto.jpg".into());
+        app.games.push(game);
+        let canvas = Canvas::new(80, 80, 1.);
+        canvas.clear(0xff0099ff);
+        let png = dir.join("capsule.PNG");
+        let jpg = dir.join("banner.jpeg");
+        let ico = dir.join("icon.ico");
+        canvas.png(png.to_str().unwrap());
+        canvas.save_fixture(
+            jpg.to_str().unwrap(),
+            0x557cf401_1a04_11d3_9a73_0000f81ef32e,
+        );
+        fs::write(&ico, include_bytes!(concat!(env!("OUT_DIR"), "/orbit.ico"))).unwrap();
+        for (slot, path) in [
+            (Slot::Capsule, &png),
+            (Slot::Banner, &jpg),
+            (Slot::Icon, &ico),
+        ] {
+            app.import_image(slot, path);
+            let dest = app.games[0].image(slot).unwrap().to_owned();
+            assert!(
+                dest.starts_with(dir.join("custom")),
+                "Failed to import {slot:?}"
+            );
+            assert_eq!(fs::read(&dest).unwrap(), fs::read(path).unwrap());
+            fs::remove_file(path).unwrap();
+            assert!(app.cache.get(Some(&dest), 96).is_some());
+        }
+        let saved = Config::load(&app.file).unwrap().records["test"].clone();
+        assert_eq!(saved, app.games[0].record);
+        let old = fs::read(&saved.cover).unwrap();
+        fs::write(&png, b"not an image").unwrap();
+        app.import_image(Slot::Capsule, &png);
+        assert!(app.message.is_some());
+        assert_eq!(old, fs::read(&saved.cover).unwrap());
+        canvas.clear(0xff998800);
+        canvas.png(png.to_str().unwrap());
+        app.import_image(Slot::Capsule, &png);
+        assert_ne!(old, fs::read(&saved.cover).unwrap());
+        app.act(Action::ClearImage(Slot::Banner));
+        let edited = Config::load(&app.file).unwrap();
+        let rec = &edited.records["test"];
+        assert!(rec.banner.as_os_str().is_empty());
+        assert_eq!(
+            app.games[0].image(Slot::Banner).unwrap(),
+            std::path::Path::new("auto.jpg")
+        );
+        assert_eq!(rec.cover, saved.cover);
+        assert_eq!(rec.icon, saved.icon);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn records_process_time_and_search() {
         let mut app = App::new(null_mut(), Config::default());
@@ -746,6 +1170,10 @@ mod tests {
             },
         );
         app.started("demo");
+        app.act(Action::Begin(Field::Playtime));
+        assert!(app.editor.is_none());
+        app.act(Action::Begin(Field::Sessions));
+        assert!(app.editor.is_none());
         app.tick();
         assert!(app.sessions.is_empty());
         let cfg = Config::load(&tmp).unwrap();

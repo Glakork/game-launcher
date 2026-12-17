@@ -1,4 +1,4 @@
-use crate::wide;
+use crate::{library::Slot, wide};
 use std::os::windows::io::AsRawHandle;
 
 // Use the kernel's exit timestamp so a delayed UI timer or an open folder
@@ -32,7 +32,7 @@ use windows_sys::Win32::{System::Registry::*, UI::Shell::ShellExecuteW};
 pub enum Pick {
     Folder,
     Exe,
-    Cover,
+    Image(Slot),
 }
 pub fn pick(hwnd: *mut std::ffi::c_void, what: Pick) -> Option<PathBuf> {
     unsafe {
@@ -53,12 +53,21 @@ pub fn pick(hwnd: *mut std::ffi::c_void, what: Pick) -> Option<PathBuf> {
                     pszSpec: w!("*.exe"),
                 }])
                 .ok()?,
-            Pick::Cover => dialog
-                .SetFileTypes(&[Common::COMDLG_FILTERSPEC {
-                    pszName: w!("Cover artwork"),
-                    pszSpec: w!("*.png;*.jpg;*.jpeg"),
-                }])
-                .ok()?,
+            Pick::Image(slot) => {
+                dialog
+                    .SetTitle(match slot {
+                        Slot::Capsule => w!("Choose a capsule"),
+                        Slot::Banner => w!("Choose a banner"),
+                        Slot::Icon => w!("Choose an icon"),
+                    })
+                    .ok()?;
+                dialog
+                    .SetFileTypes(&[Common::COMDLG_FILTERSPEC {
+                        pszName: w!("Game artwork"),
+                        pszSpec: w!("*.png;*.jpg;*.jpeg;*.jfif;*.bmp;*.gif;*.tif;*.tiff;*.ico"),
+                    }])
+                    .ok()?;
+            }
         }
         dialog.SetOptions(options).ok()?;
         dialog.Show(Some(HWND(hwnd))).ok()?;

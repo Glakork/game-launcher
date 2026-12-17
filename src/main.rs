@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod app;
 mod draw;
+mod editor;
 mod library;
 mod platform;
 mod sky;
@@ -33,6 +34,15 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
             0
         }
         WM_ERASEBKGND => 1,
+        WM_CTLCOLOREDIT => {
+            let light = GetWindowLongPtrW(lp as HWND, GWLP_USERDATA) != 0;
+            let bg = if light { 0xffffff } else { 0x1c1114 };
+            let dc = wp as HDC;
+            SetTextColor(dc, if light { 0x2a1719 } else { 0xffffff });
+            SetBkColor(dc, bg);
+            SetDCBrushColor(dc, bg);
+            GetStockObject(DC_BRUSH) as isize
+        }
         WM_CLOSE => {
             PostMessageW(hwnd, CLOSE, 0, 0);
             0
@@ -65,23 +75,30 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn keyboard(app: &mut App, key: u16, ctrl: bool) {
     use Action::*;
-    if app.edit_title.is_some() {
+    if app.editor.is_some() {
+        if key == VK_ESCAPE {
+            app.act(CancelEdit)
+        }
+        return;
+    }
+    if app.custom_art {
+        if key == VK_ESCAPE {
+            app.act(CloseArtwork)
+        }
+        return;
+    }
+    if app.menu.is_some() {
         match key {
-            VK_ESCAPE => app.act(CancelTitle),
-            VK_RETURN => app.act(ApplyTitle),
-            VK_BACK => {
-                if let Some(v) = app.edit_title.as_mut() {
-                    v.pop();
-                }
-            }
+            VK_ESCAPE | VK_APPS => app.act(Dismiss),
+            VK_UP => app.menu_key(-1),
+            VK_DOWN => app.menu_key(1),
+            VK_RETURN if app.hover != Action::None => app.act(app.hover),
             _ => {}
         }
         return;
     }
     if key == VK_ESCAPE {
-        if app.options {
-            app.act(Options)
-        } else if app.page == Page::Settings {
+        if app.page == Page::Settings {
             app.act(Done)
         } else if app.page == Page::Artwork {
             app.act(Back)
@@ -99,7 +116,9 @@ fn keyboard(app: &mut App, key: u16, ctrl: bool) {
             Next
         }),
         Page::Artwork if key == VK_RETURN => app.act(Finish),
-        Page::Library if !app.options => match key {
+        Page::Library => match key {
+            VK_APPS | VK_F10 if !app.order.is_empty() => app.act(Options),
+            VK_F2 if !app.order.is_empty() => app.act(Begin(editor::Field::Name)),
             0x4b | 0x46 if ctrl => app.act(Search),
             VK_F5 => app.act(Scan),
             VK_RETURN if app.typing => app.typing = false,
@@ -154,7 +173,7 @@ fn main() {
             0,
             name.as_ptr(),
             wide("Orbit  |  Game Launcher").as_ptr(),
-            WS_OVERLAPPEDWINDOW,
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             (sw - w) / 2,
             (sh - h) / 2 - 16,
             w,
@@ -190,9 +209,43 @@ fn main() {
         let mut scale = scale;
         let mut down = Action::None;
         let mut frame: Option<(i32, i32, f32, Canvas)> = None;
-        ShowWindow(hwnd, SW_SHOW);
+        let mut input = editor::NativeInput::default();
+        ShowWindow(
+            hwnd,
+            if app.cfg.maximize {
+                SW_MAXIMIZE
+            } else {
+                SW_SHOW
+            },
+        );
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if !input.handle.is_null() && msg.hwnd == input.handle && msg.message == WM_KEYDOWN {
+                match msg.wParam as u16 {
+                    VK_ESCAPE => app.act(Action::CancelEdit),
+                    VK_RETURN => {
+                        if let Some(e) = app.editor.as_mut() {
+                            e.value = input.text()
+                        }
+                        app.act(Action::SaveEdit);
+                    }
+                    0x41 if GetKeyState(VK_CONTROL as i32) < 0 => {
+                        input.select_all();
+                        continue;
+                    }
+                    _ => {
+                        TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                        continue;
+                    }
+                }
+                if app.editor.is_none() {
+                    input.close();
+                    SetFocus(hwnd);
+                }
+                InvalidateRect(hwnd, null(), 0);
+                continue;
+            }
             if msg.hwnd != hwnd {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -215,6 +268,9 @@ fn main() {
                         scale = (GetDpiForWindow(hwnd) as f32 / 96.)
                             .min(w as f32 / 920.)
                             .min(h as f32 / 590.);
+                        if app.page == Page::Settings {
+                            scale = scale.max((w as f32 / 1410.).min(h as f32 / 895.).min(1.6));
+                        }
                         if !frame
                             .as_ref()
                             .is_some_and(|v| v.0 == w && v.1 == h && v.2 == scale)
@@ -224,6 +280,15 @@ fn main() {
                         let c = &frame.as_ref().unwrap().3;
                         ui::render(&mut app, c);
                         c.present(dc);
+                        if let Some(e) = &app.editor {
+                            input.show(
+                                hwnd,
+                                &e.value,
+                                editor::input(c.w, c.h),
+                                scale,
+                                app.cfg.theme == 6,
+                            );
+                        }
                     }
                     EndPaint(hwnd, &ps);
                     redraw = false;
@@ -253,6 +318,10 @@ fn main() {
                         ));
                     }
                 }
+                WM_RBUTTONUP => {
+                    down = Action::None;
+                    app.context(point);
+                }
                 WM_LBUTTONDOWN => {
                     down = app.hit(point);
                     redraw = false
@@ -260,13 +329,20 @@ fn main() {
                 WM_LBUTTONUP => {
                     let a = app.hit(point);
                     if a == down {
+                        if a == Action::SaveEdit {
+                            if let Some(e) = app.editor.as_mut() {
+                                e.value = input.text()
+                            }
+                        }
                         app.act(a)
                     }
                     down = Action::None;
                 }
                 WM_MOUSEWHEEL => {
                     let direction = ((msg.wParam >> 16) as i16).signum() as i32;
-                    if app.page == Page::Settings {
+                    if app.page == Page::Settings
+                        && matches!(app.tab, app::Tab::Folders | app::Tab::Hidden)
+                    {
                         app.act(if direction > 0 {
                             Action::Prev
                         } else {
@@ -274,8 +350,9 @@ fn main() {
                         })
                     } else if app.page == Page::Library
                         && !app.grid_focus
-                        && !app.options
-                        && app.edit_title.is_none()
+                        && app.menu.is_none()
+                        && !app.custom_art
+                        && app.editor.is_none()
                     {
                         app.scroll = (app.scroll
                             - direction * if app.cfg.list { 112 } else { 128 })
@@ -288,15 +365,6 @@ fn main() {
                     keyboard(&mut app, msg.wParam as u16, ctrl);
                     if !ctrl {
                         TranslateMessage(&msg);
-                    }
-                }
-                WM_CHAR if app.edit_title.is_some() => {
-                    if let Some(ch) =
-                        char::from_u32(msg.wParam as u32).filter(|ch| !ch.is_control())
-                    {
-                        if let Some(s) = app.edit_title.as_mut().filter(|s| s.len() < 120) {
-                            s.push(ch)
-                        }
                     }
                 }
                 WM_CHAR if app.typing => {
@@ -325,6 +393,10 @@ fn main() {
                     DispatchMessageW(&msg);
                     redraw = false
                 }
+            }
+            if app.editor.is_none() && !input.handle.is_null() {
+                input.close();
+                SetFocus(hwnd);
             }
             if app.cfg.theme != theme {
                 theme = app.cfg.theme;

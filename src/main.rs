@@ -65,6 +65,19 @@ unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM
 
 fn keyboard(app: &mut App, key: u16, ctrl: bool) {
     use Action::*;
+    if app.edit_title.is_some() {
+        match key {
+            VK_ESCAPE => app.act(CancelTitle),
+            VK_RETURN => app.act(ApplyTitle),
+            VK_BACK => {
+                if let Some(v) = app.edit_title.as_mut() {
+                    v.pop();
+                }
+            }
+            _ => {}
+        }
+        return;
+    }
     if key == VK_ESCAPE {
         if app.options {
             app.act(Options)
@@ -259,7 +272,11 @@ fn main() {
                         } else {
                             Action::More
                         })
-                    } else if app.page == Page::Library && !app.grid_focus && !app.options {
+                    } else if app.page == Page::Library
+                        && !app.grid_focus
+                        && !app.options
+                        && app.edit_title.is_none()
+                    {
                         app.scroll = (app.scroll
                             - direction * if app.cfg.list { 112 } else { 128 })
                         .clamp(0, app.max_scroll);
@@ -271,6 +288,15 @@ fn main() {
                     keyboard(&mut app, msg.wParam as u16, ctrl);
                     if !ctrl {
                         TranslateMessage(&msg);
+                    }
+                }
+                WM_CHAR if app.edit_title.is_some() => {
+                    if let Some(ch) =
+                        char::from_u32(msg.wParam as u32).filter(|ch| !ch.is_control())
+                    {
+                        if let Some(s) = app.edit_title.as_mut().filter(|s| s.len() < 120) {
+                            s.push(ch)
+                        }
                     }
                 }
                 WM_CHAR if app.typing => {

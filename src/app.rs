@@ -44,6 +44,9 @@ pub enum Action {
     Play(usize),
     Star(usize),
     Options,
+    MatchTitle,
+    ApplyTitle,
+    CancelTitle,
     Cover,
     Exe,
     Reset,
@@ -58,7 +61,7 @@ pub enum Page {
     Settings,
 }
 enum Event {
-    Scanned(usize, Vec<Game>, usize),
+    Scanned(usize, Vec<Game>, usize, bool),
     Art(usize, String, Art),
     Finished(usize, usize),
 }
@@ -123,6 +126,7 @@ pub struct App {
     pub options: bool,
     pub query: String,
     pub typing: bool,
+    pub edit_title: Option<String>,
     pub folders_offset: usize,
     pub busy: bool,
     pub online: bool,
@@ -144,6 +148,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         let page = if cfg.folders.is_empty() {
             Page::Folder
+        } else if cfg.review_art {
+            Page::Artwork
         } else {
             Page::Library
         };
@@ -166,6 +172,7 @@ impl App {
             options: false,
             query: String::new(),
             typing: false,
+            edit_title: None,
             folders_offset: 0,
             busy: false,
             online: false,
@@ -207,16 +214,25 @@ impl App {
                     }
                 }
             };
-            let (games, missing) = library::scan(&cfg, &platform::cache());
-            if version.load(Ordering::Relaxed) != id {
+            let (mut games, missing) = library::scan(&cfg);
+            let active = || version.load(Ordering::Relaxed) == id;
+            let mut tasks = Vec::new();
+            if cfg.source != 2 {
+                for game in &mut games {
+                    if !active() {
+                        return;
+                    }
+                    let dir = store::cache_dir(game, cfg.source);
+                    game.art = store::cached(&dir);
+                    if store::needs_lookup(&dir, &game.art) {
+                        tasks.push((game.clone(), dir))
+                    }
+                }
+            }
+            if !active() {
                 return;
             }
-            let tasks = if cfg.source == 1 {
-                games.clone()
-            } else {
-                vec![]
-            };
-            send(Event::Scanned(id, games, missing));
+            send(Event::Scanned(id, games, missing, !tasks.is_empty()));
             if tasks.is_empty() {
                 return;
             }
@@ -226,20 +242,16 @@ impl App {
                 );
             }
             let mut failed = 0;
-            for game in tasks {
-                if version.load(Ordering::Relaxed) != id {
+            for (game, dir) in tasks {
+                if !active() {
                     break;
                 }
-                match store::enrich(&game) {
-                    Some(art) => {
-                        if art.description.is_empty() && art.hero.is_none() && art.cover.is_none() {
-                            failed += 1;
-                        }
-                        send(Event::Art(id, game.key, art));
-                    }
-                    None => failed += 1,
+                let art = store::enrich(&game, cfg.source, &dir, active);
+                if art.hero.is_none() && art.cover.is_none() {
+                    failed += 1;
                 }
-                thread::sleep(Duration::from_millis(750));
+                send(Event::Art(id, game.key, art));
+                thread::sleep(Duration::from_millis(400));
             }
             send(Event::Finished(id, failed));
             unsafe { windows::Win32::System::WinRT::RoUninitialize() }
@@ -249,9 +261,9 @@ impl App {
         let generation = self.generation.load(Ordering::Relaxed);
         while let Ok(e) = self.rx.try_recv() {
             match e {
-                Event::Scanned(id, mut games, missing) if id == generation => {
+                Event::Scanned(id, mut games, missing, online) if id == generation => {
                     self.busy = false;
-                    self.online = self.cfg.source == 1 && !games.is_empty();
+                    self.online = online;
                     for g in &mut games {
                         g.record = self.cfg.records.get(&g.key).cloned().unwrap_or_default()
                     }
@@ -277,7 +289,7 @@ impl App {
                     self.online = false;
                     if count > 0 {
                         self.notify(format!(
-                            "No Steam artwork for {count} game(s). Using local files."
+                            "No artwork for {count} game(s). Try a different title in game options."
                         ))
                     }
                 }
@@ -551,12 +563,16 @@ impl App {
             }
             Action::Reset => {
                 g.record.exe.clear();
+                g.record.artwork_title.clear();
                 g.record.cover.clear();
             }
             _ => return,
         }
         self.cfg.records.insert(g.key.clone(), g.record.clone());
         self.save();
+        if act == Action::Reset {
+            self.scan()
+        }
         if self.starred && matches!(act, Action::Star(_)) {
             self.reorder()
         }
@@ -584,8 +600,9 @@ impl App {
                 }
             }
             Next if !self.cfg.folders.is_empty() => self.page = Page::Artwork,
-            Back => self.page = Page::Folder,
+            Back if !self.cfg.review_art => self.page = Page::Folder,
             Finish => {
+                self.cfg.review_art = false;
                 self.page = Page::Library;
                 self.save();
                 self.scan();
@@ -652,6 +669,23 @@ impl App {
             }
             Play(i) => self.launch(i),
             Star(i) => self.edit(i, a),
+            MatchTitle if self.cfg.source != 2 => {
+                if let Some(g) = self.games.get(self.selected) {
+                    self.edit_title = Some(g.record.artwork_title.clone())
+                }
+            }
+            CancelTitle => self.edit_title = Option::None,
+            ApplyTitle => {
+                if let (Some(g), Some(value)) =
+                    (self.games.get_mut(self.selected), self.edit_title.take())
+                {
+                    g.record.artwork_title = value.trim().to_string();
+                    g.record.cover.clear();
+                    self.cfg.records.insert(g.key.clone(), g.record.clone());
+                    self.save();
+                    self.scan();
+                }
+            }
             Cover | Exe | Reset => self.edit(self.selected, a),
             Explore => {
                 if let Some(g) = self.games.get(self.selected) {

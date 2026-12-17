@@ -27,6 +27,7 @@ pub struct Record {
     pub star: bool,
     pub cover: PathBuf,
     pub exe: PathBuf,
+    pub artwork_title: String,
 }
 
 #[derive(Default, Clone, Debug, PartialEq)]
@@ -34,6 +35,7 @@ pub struct Config {
     pub folders: Vec<PathBuf>,
     pub theme: usize,
     pub source: usize,
+    pub review_art: bool,
     pub list: bool,
     pub sort: usize,
     pub records: BTreeMap<String, Record>,
@@ -48,12 +50,22 @@ impl Config {
             match v.as_slice() {
                 ["prefs", t, s, l, o] => {
                     cfg.theme = t.parse::<usize>().unwrap_or(0).min(8);
-                    cfg.source = s.parse::<usize>().unwrap_or(0).min(2);
+                    // Older releases used numbers for local files, Steam cache and Steam Store.
+                    // Ask once before sending an existing library to any new provider.
+                    cfg.source = match *s {
+                        "automatic" => 0,
+                        "lutris" => 1,
+                        "offline" => 2,
+                        _ => {
+                            cfg.review_art = true;
+                            0
+                        }
+                    };
                     cfg.list = *l == "1";
                     cfg.sort = o.parse::<usize>().unwrap_or(0).min(2);
                 }
                 ["root", p] if !p.is_empty() => cfg.folders.push(p.into()),
-                ["game", key, secs, last, count, star, cover, exe] => {
+                ["game", key, secs, last, count, star, cover, exe, extra @ ..] => {
                     cfg.records.insert(
                         key.to_string(),
                         Record {
@@ -63,6 +75,7 @@ impl Config {
                             star: *star == "1",
                             cover: cover.into(),
                             exe: exe.into(),
+                            artwork_title: extra.first().copied().unwrap_or_default().to_string(),
                         },
                     );
                 }
@@ -82,7 +95,10 @@ impl Config {
         writeln!(
             f,
             "prefs\t{}\t{}\t{}\t{}",
-            self.theme, self.source, self.list as u8, self.sort
+            self.theme,
+            ["automatic", "lutris", "offline"][self.source],
+            self.list as u8,
+            self.sort
         )?;
         for p in &self.folders {
             writeln!(f, "root\t{}", p.display())?;
@@ -90,13 +106,14 @@ impl Config {
         for (k, r) in &self.records {
             writeln!(
                 f,
-                "game\t{k}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "game\t{k}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.seconds,
                 r.last,
                 r.sessions,
                 r.star as u8,
                 r.cover.display(),
-                r.exe.display()
+                r.exe.display(),
+                r.artwork_title
             )?;
         }
         f.sync_all()?;
@@ -325,58 +342,7 @@ fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
     best
 }
 
-fn picture(dir: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .flat_map(|name| ["jpg", "png", "jpeg"].map(|e| dir.join(format!("{name}.{e}"))))
-        .find(|p| p.is_file())
-}
-fn local_art(dir: &Path) -> Art {
-    let mut a = Art {
-        cover: picture(dir, &["cover", "poster", "folder", "library_600x900"]),
-        hero: picture(dir, &["hero", "banner", "background", "header"]),
-        icon: picture(dir, &["icon"]),
-        ..Default::default()
-    };
-    let about = dir.join("description.txt");
-    if about.metadata().is_ok_and(|m| m.len() < 64 * 1024) {
-        if let Ok(s) = fs::read_to_string(about) {
-            a.description = s.chars().take(640).collect()
-        }
-    }
-    a
-}
-
-pub(crate) fn steam_art(a: &mut Art, cache: &Path, id: u32) {
-    let base = cache.join(id.to_string());
-    // Steam uses both flat names and per-asset hash directories.
-    for dir in std::iter::once(base.clone()).chain(entries(&base).filter(|p| p.is_dir())) {
-        for p in entries(&dir) {
-            let n = file_name(&p).to_lowercase();
-            if !(n.ends_with(".jpg") || n.ends_with(".png")) {
-                continue;
-            }
-            let slot = match n.split('.').next().unwrap_or("") {
-                "library_capsule" | "library_600x900" | "library_600x900_2x" => &mut a.cover,
-                "library_hero" | "library_hero_2x" => &mut a.hero,
-                s if s.len() == 40 && s.bytes().all(|b| b.is_ascii_hexdigit()) => &mut a.icon,
-                _ => continue,
-            };
-            if slot.is_none() {
-                *slot = Some(p)
-            }
-        }
-    }
-    if a.cover.is_none() {
-        a.cover = picture(cache, &[&format!("{id}_library_600x900")]);
-    }
-    if a.hero.is_none() {
-        a.hero = picture(&base, &["library_header", "header"])
-            .or_else(|| picture(cache, &[&format!("{id}_library_hero")]))
-    }
-}
-
-pub fn scan(cfg: &Config, cache: &Path) -> (Vec<Game>, usize) {
+pub fn scan(cfg: &Config) -> (Vec<Game>, usize) {
     let mut games = Vec::new();
     let mut seen = HashSet::new();
     let mut unavailable = 0;
@@ -432,19 +398,6 @@ pub fn scan(cfg: &Config, cache: &Path) -> (Vec<Game>, usize) {
                 continue;
             }
             g.record = cfg.records.get(&g.key).cloned().unwrap_or_default();
-            if g.dir == root {
-                g.art.cover = picture(&root, &[&name[..name.len() - 4]]);
-            } else {
-                g.art = local_art(&g.dir);
-            }
-            if cfg.source != 2 {
-                if let Some(id) = g.steam {
-                    steam_art(&mut g.art, cache, id);
-                }
-            }
-            if g.steam.is_some() && g.art.icon.is_none() && g.art.cover.is_none() {
-                g.exe = find_exe(&g.dir, &g.name);
-            }
             games.push(g);
         }
     }
@@ -502,19 +455,26 @@ mod tests {
         cfg.save(&f).unwrap();
         cfg.save(&f).unwrap();
         assert_eq!(cfg, Config::load(&f).unwrap());
-        let (games, missing) = scan(&cfg, &cache);
+        let (games, missing) = scan(&cfg);
         assert_eq!((games.len(), missing), (3, 0));
         assert_eq!(games[0].steam, Some(42));
         assert_eq!(games[0].record.seconds, 101);
-        assert!(games[0].cover().unwrap().ends_with("library_capsule.jpg"));
+        assert!(games[0].cover().is_none());
         assert!(games[2]
             .exe
             .as_ref()
             .unwrap()
             .ends_with("MoonQuest-Win64-Shipping.exe"));
-        assert!(games[2].cover().unwrap().ends_with("cover.jpg"));
+        assert!(games[2].cover().is_none());
         cfg.source = 2;
-        assert!(scan(&cfg, &cache).0[0].cover().is_none());
+        assert!(scan(&cfg).0[0].cover().is_none());
+        fs::write(
+            &f,
+            "prefs\t0\t0\t1\t0\nroot\tgames\ngame\tsteam:42\t10\t12\t1\t1\t\t\n",
+        )
+        .unwrap();
+        let old = Config::load(&f).unwrap();
+        assert!(old.review_art && old.list && old.records["steam:42"].star);
         for path in [tmp.join("steamapps"), cache] {
             fs::remove_dir_all(path).unwrap()
         }

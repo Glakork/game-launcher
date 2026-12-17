@@ -48,7 +48,7 @@ fn self_contained_desktop() {
     let path = dir.join("OrbitLauncher/library.tsv");
     fs::write(
         &path,
-        format!("prefs\t0\t2\t0\t0\nroot\t{}\n", root.display()),
+        format!("prefs\t0\toffline\t0\t0\nroot\t{}\n", root.display()),
     )
     .unwrap();
     let source = dir.join("fixture.rs");
@@ -119,7 +119,7 @@ fn self_contained_desktop() {
     }
     let state = fs::read_to_string(path).unwrap();
     assert!(
-        state.contains("prefs\t0\t2\t1\t0"),
+        state.contains("prefs\t0\toffline\t1\t0"),
         "Grid to List click was not saved"
     );
     let row = state

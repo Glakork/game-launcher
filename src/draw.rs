@@ -1,13 +1,17 @@
 //! Small RAII wrappers around GDI+. Coordinates are device-independent pixels.
 use crate::wide;
 use std::{
+    cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
     ptr::{null, null_mut},
 };
 use windows_sys::Win32::{
-    Graphics::{Gdi::HDC, GdiPlus::*},
-    UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW},
+    Foundation::RECT,
+    Graphics::{
+        Gdi::{self, HDC},
+        GdiPlus::*,
+    },
 };
 
 pub type Color = u32;
@@ -111,19 +115,7 @@ impl Image {
         let name = wide(&file.to_string_lossy());
         let mut bmp = null_mut();
         unsafe {
-            if file
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-            {
-                let mut icon = null_mut();
-                if PrivateExtractIconsW(name.as_ptr(), 0, 64, 64, &mut icon, null_mut(), 1, 0) != 1
-                    || icon.is_null()
-                {
-                    return None;
-                }
-                GdipCreateBitmapFromHICON(icon, &mut bmp);
-                DestroyIcon(icon);
-            } else if GdipCreateBitmapFromFile(name.as_ptr(), &mut bmp) != 0 {
+            if GdipCreateBitmapFromFile(name.as_ptr(), &mut bmp) != 0 {
                 return None;
             }
             if bmp.is_null() {
@@ -212,9 +204,16 @@ impl Shape {
     }
 }
 
+// Keep the back buffer at the physical size of the client area. GDI+ draws
+// the artwork into it and Windows lays out each line of text at screen DPI.
 pub struct Canvas {
     g: *mut GpGraphics,
-    img: Image,
+    dc: HDC,
+    bitmap: Gdi::HBITMAP,
+    previous: Gdi::HGDIOBJ,
+    fonts: RefCell<HashMap<(i32, i32), Gdi::HFONT>>,
+    scale: f32,
+    pixels: (i32, i32),
     pub w: i32,
     pub h: i32,
 }
@@ -222,44 +221,91 @@ impl Drop for Canvas {
     fn drop(&mut self) {
         unsafe {
             GdipDeleteGraphics(self.g);
+            for font in self.fonts.get_mut().values() {
+                Gdi::DeleteObject(*font);
+            }
+            Gdi::SelectObject(self.dc, self.previous);
+            Gdi::DeleteObject(self.bitmap);
+            Gdi::DeleteDC(self.dc);
         }
     }
 }
 impl Canvas {
     pub fn new(w: i32, h: i32, scale: f32) -> Self {
-        let img = Image::blank(w, h);
         let mut g = null_mut();
         unsafe {
-            GdipGetImageGraphicsContext(img.0, &mut g);
+            let dc = Gdi::CreateCompatibleDC(null_mut());
+            let info = Gdi::BITMAPINFO {
+                bmiHeader: Gdi::BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<Gdi::BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let bitmap = Gdi::CreateDIBSection(
+                dc,
+                &info,
+                Gdi::DIB_RGB_COLORS,
+                &mut null_mut(),
+                null_mut(),
+                0,
+            );
+            assert!(!bitmap.is_null());
+            let previous = Gdi::SelectObject(dc, bitmap);
+            assert_eq!(GdipCreateFromHDC(dc, &mut g), 0);
             GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
             GdipSetInterpolationMode(g, InterpolationModeBilinear);
             GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
-            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
             GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
-        }
-        Self {
-            g,
-            img,
-            w: (w as f32 / scale) as i32,
-            h: (h as f32 / scale) as i32,
+            Self {
+                g,
+                dc,
+                bitmap,
+                previous,
+                fonts: RefCell::default(),
+                scale,
+                pixels: (w, h),
+                w: (w as f32 / scale) as i32,
+                h: (h as f32 / scale) as i32,
+            }
         }
     }
     pub fn present(&self, dc: HDC) {
         unsafe {
-            let mut screen = null_mut();
-            GdipCreateFromHDC(dc, &mut screen);
-            GdipDrawImageRectI(screen, self.img.0, 0, 0, self.img.1, self.img.2);
-            GdipDeleteGraphics(screen);
+            GdipFlush(self.g, FlushIntentionSync);
+            Gdi::BitBlt(
+                dc,
+                0,
+                0,
+                self.pixels.0,
+                self.pixels.1,
+                self.dc,
+                0,
+                0,
+                Gdi::SRCCOPY,
+            );
         }
     }
     #[cfg(test)]
     pub fn png(&self, path: &str) {
         let guid = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
         unsafe {
+            GdipFlush(self.g, FlushIntentionSync);
+            Gdi::GdiFlush();
+            let mut bmp = null_mut();
             assert_eq!(
-                GdipSaveImageToFile(self.img.0, wide(path).as_ptr(), &guid, null()),
+                GdipCreateBitmapFromHBITMAP(self.bitmap, null_mut(), &mut bmp),
                 0
-            )
+            );
+            let img = Image(bmp.cast(), self.pixels.0, self.pixels.1);
+            assert_eq!(
+                GdipSaveImageToFile(img.0, wide(path).as_ptr(), &guid, null()),
+                0
+            );
         }
     }
     pub fn clear(&self, c: Color) {
@@ -390,65 +436,74 @@ impl Canvas {
         if s.is_empty() || b.w <= 0 || b.h <= 0 {
             return;
         }
-        let font_name = match style {
-            2 => "Segoe MDL2 Assets",
-            1 if size < 22 => "Segoe UI Semibold",
-            _ => "Segoe UI",
+        let px = |n: i32| (n as f32 * self.scale).round() as i32;
+        let mut rect = RECT {
+            left: px(b.x),
+            top: px(b.y),
+            right: px(b.x + b.w),
+            bottom: px(b.y + b.h),
         };
-        let layout = RectF {
-            X: b.x as f32,
-            Y: b.y as f32,
-            Width: b.w as f32,
-            Height: b.h as f32,
-        };
+        let flags = Gdi::DT_NOPREFIX
+            | Gdi::DT_END_ELLIPSIS
+            | match align {
+                2 => Gdi::DT_WORDBREAK | Gdi::DT_EDITCONTROL,
+                1 => Gdi::DT_CENTER | Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
+                _ => Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
+            };
         unsafe {
-            let mut family = null_mut();
-            let mut font = null_mut();
-            let mut fmt = null_mut();
-            let mut br = null_mut();
-            if GdipCreateFontFamilyFromName(wide(font_name).as_ptr(), null_mut(), &mut family) != 0
-            {
+            let font = *self
+                .fonts
+                .borrow_mut()
+                .entry((size, style))
+                .or_insert_with(|| {
+                    let (face, weight) = match style {
+                        2 => ("Segoe MDL2 Assets", Gdi::FW_NORMAL),
+                        1 if size >= 22 => ("Segoe UI", Gdi::FW_BOLD),
+                        1 => ("Segoe UI Semibold", Gdi::FW_NORMAL),
+                        _ => ("Segoe UI", Gdi::FW_NORMAL),
+                    };
+                    Gdi::CreateFontW(
+                        -px(size),
+                        0,
+                        0,
+                        0,
+                        weight as i32,
+                        0,
+                        0,
+                        0,
+                        Gdi::DEFAULT_CHARSET as u32,
+                        0,
+                        0,
+                        if size >= 22 || style == 2 {
+                            Gdi::ANTIALIASED_QUALITY
+                        } else {
+                            Gdi::CLEARTYPE_QUALITY
+                        } as u32,
+                        0,
+                        wide(face).as_ptr(),
+                    )
+                });
+            let mut clip = RectF::default();
+            GdipGetVisibleClipBounds(self.g, &mut clip);
+            let mut dc = null_mut();
+            if GdipGetDC(self.g, &mut dc) != 0 {
                 return;
             }
-            GdipCreateFont(
-                family,
-                size as f32,
-                if style == 1 && size >= 22 { 1 } else { 0 },
-                UnitPixel,
-                &mut font,
+            let state = Gdi::SaveDC(dc);
+            let screen = |v: f32| (v * self.scale).round() as i32;
+            Gdi::IntersectClipRect(
+                dc,
+                screen(clip.X),
+                screen(clip.Y),
+                screen(clip.X + clip.Width),
+                screen(clip.Y + clip.Height),
             );
-            GdipCreateStringFormat(
-                if align == 2 {
-                    StringFormatFlagsLineLimit
-                } else {
-                    StringFormatFlagsNoWrap
-                },
-                0,
-                &mut fmt,
-            );
-            GdipSetStringFormatAlign(
-                fmt,
-                if align == 1 {
-                    StringAlignmentCenter
-                } else {
-                    StringAlignmentNear
-                },
-            );
-            GdipSetStringFormatLineAlign(
-                fmt,
-                if align == 2 {
-                    StringAlignmentNear
-                } else {
-                    StringAlignmentCenter
-                },
-            );
-            GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
-            GdipCreateSolidFill(c, &mut br);
-            GdipDrawString(self.g, wide(s).as_ptr(), -1, font, &layout, fmt, br.cast());
-            GdipDeleteBrush(br.cast());
-            GdipDeleteStringFormat(fmt);
-            GdipDeleteFont(font);
-            GdipDeleteFontFamily(family);
+            Gdi::SelectObject(dc, font);
+            Gdi::SetBkMode(dc, Gdi::TRANSPARENT as i32);
+            Gdi::SetTextColor(dc, (c.swap_bytes() >> 8) & 0xffffff);
+            Gdi::DrawTextW(dc, wide(s).as_ptr(), -1, &mut rect, flags);
+            Gdi::RestoreDC(dc, state);
+            GdipReleaseDC(self.g, dc);
         }
     }
 }

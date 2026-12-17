@@ -14,15 +14,17 @@ Orbit detects Steam installations from their app manifests. For other games it l
 
 ## Artwork and privacy
 
+On first launch or after upgrading from 0.1, choose how to get artwork. Existing folders, favorites, custom covers, and play history are preserved. No game account, store client or developer key is needed for artwork.
+
 | Source | What it does |
 | --- | --- |
-| Steam library (default) | Reads local images and Steam's existing cache. Works offline. |
-| Steam Store | Adds optional lookups using Steam IDs or game titles. Exact normalized title matches provide metadata only. Orbit never changes a game's launch command based on a search result. |
-| Local files | Uses your images, descriptions and available executable icons without Steam artwork lookups. |
+| Automatic (default) | Looks up game titles through Lutris for portrait covers, icons and banners. Uses the public Steam Store catalog for large banners, descriptions and missing covers. |
+| Lutris only | Looks up titles through Lutris and makes no Steam artwork requests. |
+| Offline | Disables all artwork requests. Shows generated tiles or covers you choose. |
 
-Place `cover.jpg`, `hero.jpg`, `icon.png` or `description.txt` inside a game folder. JPG, JPEG and PNG images are supported. For a loose EXE, use a matching file stem such as `Example.jpg` beside `Example.exe`. You can set a custom cover from the game’s **…** menu. Portrait covers look best at 2∶3.
+Orbit no longer scans local images, executable icons or Steam's library cache. To choose an image yourself, use **… → Choose cover**. Portrait JPG and PNG covers work best at 2∶3. To correct a failed match, use **… → Match artwork by title** and enter the game's catalog title. This replaces any custom cover without changing the launch target. Leave the field blank to restore automatic matching.
 
-Online mode contacts Steam's Store and artwork servers. Steam can change endpoints, restrict lookups or omit images for individual titles. Orbit falls back to local art or a generated tile when needed. It stores preferences and play history in `%LOCALAPPDATA%\OrbitLauncher\library.tsv` and downloaded files in the adjacent `art` folder. Back up that TSV before moving to another PC.
+Online lookups use a game title or Steam app ID. Orbit never sends launch paths, play history or account credentials. A title may come from the game folder name or executable filename. Matches must agree after punctuation and capitalization are normalized. Artwork availability varies by game and provider. Downloads are cached under `%LOCALAPPDATA%\OrbitLauncher\art\v2` for quick startup. Partially populated entries are retried after 24 hours. Back up `%LOCALAPPDATA%\OrbitLauncher\library.tsv` to preserve preferences and history.
 
 ## Using the library
 
@@ -36,6 +38,10 @@ Online mode contacts Steam's Store and artwork servers. Steam can change endpoin
 
 Playtime starts with sessions launched through Orbit. Steam games use Steam's launch protocol and running status. A standalone game is tracked by its selected executable. If a bootstrapper exits as soon as the real game opens, choose the actual game executable instead. Orbit checks active sessions once a second, saves every 30 seconds, and records the final duration on exit. Minimize Orbit to keep tracking. Closing it ends tracking and leaves running games alone. Orbit does not import historical Steam hours.
 
+## Rendering
+
+Orbit draws text with native Windows fonts, aligns it to physical pixels and displays the back buffer at a 1∶1 scale. Small labels use ClearType and larger headings use grayscale smoothing.
+
 ## Build and test
 
 Use stable Rust for `x86_64-pc-windows-msvc`, the Visual Studio C++ build tools, and the Windows SDK. The SDK resource compiler embeds the generated icon.
@@ -47,7 +53,7 @@ cargo test --locked
 cargo build --release --locked
 ```
 
-The binary is `target\release\orbit-launcher.exe`. To render visual checks using any available local Steam cache, run `cargo test --bin orbit-launcher previews -- --ignored`. The previews stay under `target` and use sample play history. To test the native window and a temporary game in isolation, close Orbit and run `cargo test --release --test desktop -- --ignored --nocapture` on a Windows desktop.
+The binary is `target\release\orbit-launcher.exe`. To render visual checks at 100%, 125% and 150% Windows scaling, run `cargo test --bin orbit-launcher previews -- --ignored`. To check live artwork access using public sample titles, run `cargo test --bin orbit-launcher live_artwork -- --ignored --nocapture`. The previews stay under `target` and use sample play history. To test the native window and a temporary game in isolation, close Orbit and run `cargo test --release --test desktop -- --ignored --nocapture` on a Windows desktop.
 
 ## Releases
 

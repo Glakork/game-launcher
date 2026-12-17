@@ -59,7 +59,7 @@ impl Theme {
             },
             panel: mix(bg, fg, if oled { 0.035 } else { 0.074 }),
             edge: mix(bg, fg, 0.132),
-            soft: mix(bg, fg, 0.63),
+            soft: mix(bg, fg, if light { 0.69 } else { 0.77 }),
             hot: if light {
                 accent
             } else {
@@ -209,19 +209,19 @@ impl Ui<'_> {
         let h = if compact { 57 } else { 72 };
         for (i, (symbol, label, info)) in [
             (
-                "\u{e7f1}",
-                "Steam library",
-                "Use Steam’s cached art and icons. Works offline.",
-            ),
-            (
                 "\u{e753}",
-                "Steam Store",
-                "Send game titles or IDs to Steam for art and descriptions.",
+                "Automatic",
+                "Search Lutris and Steam by title. No account needed.",
             ),
             (
-                "\u{e8b9}",
-                "Local files",
-                "Use images in your game folders and executable icons.",
+                "\u{e7fc}",
+                "Lutris only",
+                "Find covers, banners and icons by title on Lutris.",
+            ),
+            (
+                "\u{e8bb}",
+                "Offline",
+                "Use initials and custom covers. No online lookups.",
             ),
         ]
         .iter()
@@ -270,7 +270,7 @@ impl Ui<'_> {
             c.label(
                 r(x + 50, b.y + h / 2 - 1, w - 82, 22),
                 info,
-                12,
+                13,
                 t.soft,
                 false,
             );
@@ -396,12 +396,20 @@ impl Ui<'_> {
         } else {
             c.label(
                 r(x, top + 84, width, 28),
-                "Pick a source for covers, banners and game icons.",
+                if app.cfg.review_art {
+                    "Choose a source for your existing games."
+                } else {
+                    "Choose how Orbit finds covers, banners and icons."
+                },
                 15,
                 t.soft,
                 false,
             );
             self.sources(x, top + 133, width, app.cfg.source, false);
+            if app.cfg.review_art {
+                self.button(r(x, top + 408, width, 50), Finish, "Open library", "", true);
+                return;
+            }
             self.button(r(x, top + 408, 110, 50), Back, "Back", LEFT, false);
             self.button(
                 r(x + 124, top + 408, width - 124, 50),
@@ -763,7 +771,6 @@ impl Ui<'_> {
                     .icon
                     .as_deref()
                     .or(g.cover())
-                    .or(g.exe.as_deref())
                     .or(g.art.hero.as_deref());
                 if let Some(img) = app.cache.get(art, 72) {
                     c.image(icon, img, 7)
@@ -954,7 +961,7 @@ impl Ui<'_> {
             );
         }
         c.fill(r(x - 43, y - 43, 86, 86), 43, 0x28ffffff);
-        if let Some(img) = cache.get(g.art.icon.as_deref().or(g.exe.as_deref()), 72) {
+        if let Some(img) = cache.get(g.art.icon.as_deref(), 72) {
             c.image(r(x - 28, y - 28, 56, 56), img, 10)
         } else {
             c.center(
@@ -1084,20 +1091,67 @@ impl Ui<'_> {
                 false,
             );
         }
-        if app.options {
+        if let Some(value) = &app.edit_title {
+            self.hits.clear();
+            let panel = r(c.w / 2 - 250, c.h / 2 - 139, 500, 278);
+            let x = panel.x + 30;
+            let y = panel.y + 23;
+            c.fill(r(0, 0, c.w, c.h), 0, 0xae05030e);
+            c.fill(panel, 16, mix(t.bg, t.fg, 0.055));
+            c.stroke(panel, 16, t.edge, 1.);
+            c.label(r(x, y, 440, 36), "Match artwork by title", 24, t.fg, true);
+            c.label(r(x, y + 46, 440, 26), &g.name, 15, t.soft, true);
+            let input = r(x, y + 84, 440, 44);
+            c.fill(input, 8, t.bg);
+            c.stroke(input, 8, t.hot, 1.5);
+            c.label(
+                r(x + 12, y + 84, 414, 44),
+                &if value.is_empty() {
+                    "Type a game title…".to_string()
+                } else {
+                    format!("{value}│")
+                },
+                16,
+                if value.is_empty() { t.soft } else { t.fg },
+                false,
+            );
+            c.label(
+                r(x, y + 136, 440, 28),
+                "Replaces custom covers. Leave blank to use the original title.",
+                14,
+                t.soft,
+                false,
+            );
+            self.button(r(x, y + 187, 130, 43), CancelTitle, "Cancel", "", false);
+            self.button(
+                r(x + 144, y + 187, 296, 43),
+                ApplyTitle,
+                "Find artwork",
+                "\u{e721}",
+                true,
+            );
+        } else if app.options {
             self.hits.clear();
             self.hits.push((r(0, 0, c.w, c.h), Options));
-            let menu = r(x + width - 254, action_y + 49, 254, 193);
+            let menu_h = if app.cfg.source == 2 { 193 } else { 238 };
+            let menu = r(
+                x + width - 254,
+                (action_y + 49).min(c.h - menu_h - 12),
+                254,
+                menu_h,
+            );
             c.fill(menu.grow(4), 15, 0x30000000);
             c.fill(menu, 12, mix(t.bg, t.fg, 0.08));
             c.stroke(menu, 12, t.edge, 1.);
             for (n, (a, label, icon)) in [
+                (MatchTitle, "Match artwork by title…", "\u{e721}"),
                 (Cover, "Choose cover…", "\u{eb9f}"),
                 (Exe, "Choose executable…", "\u{e8a5}"),
                 (Explore, "Open game folder", FOLDER),
-                (Reset, "Reset cover and executable", "\u{e777}"),
+                (Reset, "Reset game overrides", "\u{e777}"),
             ]
             .iter()
+            .filter(|(a, _, _)| *a != MatchTitle || app.cfg.source != 2)
             .enumerate()
             {
                 let row = r(menu.x + 6, menu.y + 7 + n as i32 * 45, 242, 43);
@@ -1122,15 +1176,20 @@ fn initials(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::library::{self, Config};
+    use crate::library::Config;
     #[test]
-    #[ignore = "Local visual review with optional Steam cache"]
+    #[ignore = "Local visual review using generated placeholders"]
     fn previews() {
         let _engine = Engine::start();
         let mut app = App::new(std::ptr::null_mut(), Config::default());
         let c = Canvas::new(1220, 760, 1.);
         render(&mut app, &c);
         c.png("target/folder.png");
+        for (factor, name) in [(1.25, "125"), (1.5, "150")] {
+            let scaled = Canvas::new((1220. * factor) as i32, (760. * factor) as i32, factor);
+            render(&mut app, &scaled);
+            scaled.png(&format!("target/folder-{name}.png"));
+        }
         app.cfg.folders.push(r"D:\Games".into());
         app.page = Page::Artwork;
         render(&mut app, &c);
@@ -1158,7 +1217,6 @@ mod tests {
                 steam: Some(id),
                 ..Default::default()
             };
-            library::steam_art(&mut g.art, &crate::platform::cache(), id);
             g.record.star = id % 4 != 0 || id == 1091500;
             g.record.seconds = (id % 300000) as u64;
             g.record.sessions = 13;
@@ -1175,6 +1233,10 @@ mod tests {
         app.focus(2, false);
         render(&mut app, &c);
         c.png("target/list.png");
+        app.act(MatchTitle);
+        render(&mut app, &c);
+        c.png("target/match.png");
+        app.act(CancelTitle);
         let c = Canvas::new(920, 590, 1.);
         app.cfg.theme = 6;
         app.page = Page::Settings;

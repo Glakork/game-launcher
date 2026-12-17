@@ -74,31 +74,6 @@ pub fn pick(hwnd: *mut std::ffi::c_void, what: Pick) -> Option<PathBuf> {
 }
 
 const VALVE: &str = r"Software\Valve\Steam";
-pub fn cache() -> PathBuf {
-    let mut buf = [0u16; 1024];
-    let mut len = (buf.len() * 2) as u32;
-    let ok = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            wide(VALVE).as_ptr(),
-            wide("SteamPath").as_ptr(),
-            RRF_RT_REG_SZ,
-            null_mut(),
-            buf.as_mut_ptr().cast(),
-            &mut len,
-        )
-    };
-    let steam = if ok == 0 && len > 2 {
-        PathBuf::from(String::from_utf16_lossy(&buf[..len as usize / 2 - 1]))
-    } else {
-        PathBuf::from(
-            std::env::var_os("ProgramFiles(x86)")
-                .unwrap_or_else(|| r"C:\Program Files (x86)".into()),
-        )
-        .join("Steam")
-    };
-    steam.join("appcache/librarycache")
-}
 pub fn running(id: u32) -> bool {
     let mut val = 0u32;
     let code = unsafe {

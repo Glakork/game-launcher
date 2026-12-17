@@ -1,0 +1,454 @@
+//! Small RAII wrappers around GDI+. Coordinates are device-independent pixels.
+use crate::wide;
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Graphics::{Gdi::HDC, GdiPlus::*},
+    UI::WindowsAndMessaging::{DestroyIcon, PrivateExtractIconsW},
+};
+
+pub type Color = u32;
+pub fn alpha(c: Color, a: u32) -> Color {
+    (c & 0xffffff) | (a << 24)
+}
+pub fn mix(a: Color, b: Color, x: f32) -> Color {
+    let t = (x.clamp(0., 1.) * 256.) as u32;
+    let ch = |s: u32| ((((a >> s) & 255) * (256 - t) + ((b >> s) & 255) * t) >> 8) << s;
+    0xff000000 | ch(16) | ch(8) | ch(0)
+}
+#[derive(Clone, Copy, Debug, Default)]
+pub struct R {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
+}
+pub fn r(x: i32, y: i32, w: i32, h: i32) -> R {
+    R { x, y, w, h }
+}
+impl R {
+    pub fn grow(self, d: i32) -> R {
+        r(self.x - d, self.y - d, self.w + d * 2, self.h + d * 2)
+    }
+    pub fn contains(self, (x, y): (i32, i32)) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+    pub fn center(self) -> (i32, i32) {
+        (self.x + self.w / 2, self.y + self.h / 2)
+    }
+}
+pub struct Engine(usize);
+impl Engine {
+    pub fn start() -> Self {
+        let mut token = 0;
+        let conf = GdiplusStartupInput {
+            GdiplusVersion: 1,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { GdiplusStartup(&mut token, &conf, null_mut()) }, 0);
+        Self(token)
+    }
+}
+impl Drop for Engine {
+    fn drop(&mut self) {
+        unsafe { GdiplusShutdown(self.0) }
+    }
+}
+
+pub struct Image(*mut GpImage, i32, i32);
+impl Drop for Image {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDisposeImage(self.0);
+        }
+    }
+}
+impl Image {
+    fn blank(w: i32, h: i32) -> Self {
+        unsafe {
+            let mut p = null_mut();
+            assert_eq!(
+                GdipCreateBitmapFromScan0(w, h, 0, 0xe200b, null(), &mut p),
+                0
+            );
+            Self(p.cast(), w, h)
+        }
+    }
+    pub fn pixels(w: i32, h: i32, mut data: Vec<u32>) -> Self {
+        assert_eq!(data.len(), (w * h) as usize);
+        let mut bitmap = null_mut();
+        unsafe {
+            assert_eq!(
+                GdipCreateBitmapFromScan0(
+                    w,
+                    h,
+                    4 * w,
+                    0xe200b,
+                    data.as_mut_ptr().cast(),
+                    &mut bitmap
+                ),
+                0
+            );
+            let img = Self(bitmap.cast(), w, h);
+            img.copy(w, h)
+        }
+    }
+    fn copy(&self, w: i32, h: i32) -> Self {
+        let img = Self::blank(w, h);
+        unsafe {
+            let mut g = null_mut();
+            GdipGetImageGraphicsContext(img.0, &mut g);
+            GdipSetInterpolationMode(g, InterpolationModeHighQualityBilinear);
+            GdipDrawImageRectI(g, self.0, 0, 0, w, h);
+            GdipDeleteGraphics(g);
+        }
+        img
+    }
+    fn load(file: &Path, limit: i32) -> Option<Self> {
+        let name = wide(&file.to_string_lossy());
+        let mut bmp = null_mut();
+        unsafe {
+            if file
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
+            {
+                let mut icon = null_mut();
+                if PrivateExtractIconsW(name.as_ptr(), 0, 64, 64, &mut icon, null_mut(), 1, 0) != 1
+                    || icon.is_null()
+                {
+                    return None;
+                }
+                GdipCreateBitmapFromHICON(icon, &mut bmp);
+                DestroyIcon(icon);
+            } else if GdipCreateBitmapFromFile(name.as_ptr(), &mut bmp) != 0 {
+                return None;
+            }
+            if bmp.is_null() {
+                return None;
+            }
+            let mut w = 0;
+            let mut h = 0;
+            GdipGetImageWidth(bmp.cast(), &mut w);
+            GdipGetImageHeight(bmp.cast(), &mut h);
+            let img = Self(bmp.cast(), w as i32, h as i32);
+            if w == 0 || h == 0 || w as u64 * h as u64 > 36_000_000 {
+                return None;
+            }
+            let s = (limit as f32 / w.max(h) as f32).min(1.);
+            // Copy even small images. The original decoder keeps the file locked.
+            Some(img.copy((w as f32 * s).max(1.) as i32, (h as f32 * s).max(1.) as i32))
+        }
+    }
+}
+#[derive(Default)]
+pub struct Cache {
+    clock: u64,
+    entries: HashMap<(PathBuf, i32), (u64, Option<Image>)>,
+    pub scene: Option<Image>,
+}
+impl Cache {
+    pub fn reset(&mut self) {
+        self.entries.clear();
+        self.scene = None
+    }
+    pub fn get(&mut self, path: Option<&Path>, limit: i32) -> Option<&Image> {
+        let key = (path?.to_owned(), limit);
+        self.clock += 1;
+        if self.entries.len() >= 80 && !self.entries.contains_key(&key) {
+            if let Some(k) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.0)
+                .map(|(k, _)| k.clone())
+            {
+                self.entries.remove(&k);
+            }
+        }
+        // Large hero images use their own much smaller budget.
+        if limit > 500 && !self.entries.contains_key(&key) {
+            self.entries.retain(|(_, n), _| *n <= 500)
+        }
+        let item = self
+            .entries
+            .entry(key)
+            .or_insert_with_key(|(path, _)| (0, Image::load(path, limit)));
+        item.0 = self.clock;
+        item.1.as_ref()
+    }
+}
+
+struct Shape(*mut GpPath);
+impl Drop for Shape {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDeletePath(self.0);
+        }
+    }
+}
+impl Shape {
+    fn new(b: R, rad: i32) -> Self {
+        let mut p = null_mut();
+        unsafe {
+            GdipCreatePath(FillModeWinding, &mut p);
+            let d = (2 * rad).min(b.w).min(b.h);
+            if d < 2 {
+                GdipAddPathRectangleI(p, b.x, b.y, b.w, b.h);
+            } else {
+                for (x, y, a) in [
+                    (0, 0, 180.),
+                    (b.w - d, 0, 270.),
+                    (b.w - d, b.h - d, 0.),
+                    (0, b.h - d, 90.),
+                ] {
+                    GdipAddPathArcI(p, b.x + x, b.y + y, d, d, a, 90.);
+                }
+                GdipClosePathFigure(p);
+            }
+        }
+        Self(p)
+    }
+}
+
+pub struct Canvas {
+    g: *mut GpGraphics,
+    img: Image,
+    pub w: i32,
+    pub h: i32,
+}
+impl Drop for Canvas {
+    fn drop(&mut self) {
+        unsafe {
+            GdipDeleteGraphics(self.g);
+        }
+    }
+}
+impl Canvas {
+    pub fn new(w: i32, h: i32, scale: f32) -> Self {
+        let img = Image::blank(w, h);
+        let mut g = null_mut();
+        unsafe {
+            GdipGetImageGraphicsContext(img.0, &mut g);
+            GdipSetSmoothingMode(g, SmoothingModeAntiAlias);
+            GdipSetInterpolationMode(g, InterpolationModeBilinear);
+            GdipSetPixelOffsetMode(g, PixelOffsetModeHalf);
+            GdipSetTextRenderingHint(g, TextRenderingHintAntiAliasGridFit);
+            GdipScaleWorldTransform(g, scale, scale, MatrixOrderPrepend);
+        }
+        Self {
+            g,
+            img,
+            w: (w as f32 / scale) as i32,
+            h: (h as f32 / scale) as i32,
+        }
+    }
+    pub fn present(&self, dc: HDC) {
+        unsafe {
+            let mut screen = null_mut();
+            GdipCreateFromHDC(dc, &mut screen);
+            GdipDrawImageRectI(screen, self.img.0, 0, 0, self.img.1, self.img.2);
+            GdipDeleteGraphics(screen);
+        }
+    }
+    #[cfg(test)]
+    pub fn png(&self, path: &str) {
+        let guid = windows_sys::core::GUID::from_u128(0x557cf406_1a04_11d3_9a73_0000f81ef32e);
+        unsafe {
+            assert_eq!(
+                GdipSaveImageToFile(self.img.0, wide(path).as_ptr(), &guid, null()),
+                0
+            )
+        }
+    }
+    pub fn clear(&self, c: Color) {
+        unsafe {
+            GdipGraphicsClear(self.g, c);
+        }
+    }
+    pub fn fill(&self, b: R, rad: i32, c: Color) {
+        unsafe {
+            let mut brush = null_mut();
+            GdipCreateSolidFill(c, &mut brush);
+            if rad == 0 {
+                GdipFillRectangleI(self.g, brush.cast(), b.x, b.y, b.w, b.h);
+            } else {
+                GdipFillPath(self.g, brush.cast(), Shape::new(b, rad).0);
+            }
+            GdipDeleteBrush(brush.cast());
+        }
+    }
+    pub fn stroke(&self, b: R, rad: i32, c: Color, size: f32) {
+        unsafe {
+            let mut pen = null_mut();
+            GdipCreatePen1(c, size, UnitPixel, &mut pen);
+            GdipDrawPath(self.g, pen, Shape::new(b, rad).0);
+            GdipDeletePen(pen);
+        }
+    }
+    pub fn line(&self, start: (i32, i32), end: (i32, i32), c: Color, size: f32) {
+        unsafe {
+            let mut pen = null_mut();
+            GdipCreatePen1(c, size, UnitPixel, &mut pen);
+            GdipSetPenStartCap(pen, LineCapRound);
+            GdipSetPenEndCap(pen, LineCapRound);
+            GdipDrawLineI(self.g, pen, start.0, start.1, end.0, end.1);
+            GdipDeletePen(pen);
+        }
+    }
+    pub fn grad(&self, b: R, rad: i32, from: Color, to: Color, horizontal: bool) {
+        let mut br = null_mut();
+        let p = PointF {
+            X: b.x as f32,
+            Y: b.y as f32,
+        };
+        let q = if horizontal {
+            PointF {
+                X: (b.x + b.w) as f32,
+                Y: p.Y,
+            }
+        } else {
+            PointF {
+                X: p.X,
+                Y: (b.y + b.h) as f32,
+            }
+        };
+        unsafe {
+            GdipCreateLineBrush(&p, &q, from, to, WrapModeTileFlipXY, &mut br);
+            GdipFillPath(self.g, br.cast(), Shape::new(b, rad).0);
+            GdipDeleteBrush(br.cast());
+        }
+    }
+    pub fn clip(&self, b: R, rad: i32) -> u32 {
+        unsafe {
+            let mut state = 0;
+            GdipSaveGraphics(self.g, &mut state);
+            GdipSetClipPath(self.g, Shape::new(b, rad).0, CombineModeIntersect);
+            state
+        }
+    }
+    pub fn restore(&self, state: u32) {
+        unsafe {
+            GdipRestoreGraphics(self.g, state);
+        }
+    }
+    pub fn image(&self, b: R, img: &Image, rad: i32) {
+        let state = self.clip(b, rad);
+        let scale = (img.1 as f32 / b.w as f32).min(img.2 as f32 / b.h as f32);
+        let (sw, sh) = (b.w as f32 * scale, b.h as f32 * scale);
+        unsafe {
+            GdipDrawImageRectRect(
+                self.g,
+                img.0,
+                b.x as f32,
+                b.y as f32,
+                b.w as f32,
+                b.h as f32,
+                (img.1 as f32 - sw) / 2.,
+                (img.2 as f32 - sh) / 2.,
+                sw,
+                sh,
+                UnitPixel,
+                null(),
+                0,
+                null_mut(),
+            );
+        }
+        self.restore(state)
+    }
+    pub fn label(&self, b: R, s: &str, size: i32, c: Color, bold: bool) {
+        self.text(b, s, size, c, if bold { 1 } else { 0 }, 0);
+    }
+    pub fn center(&self, b: R, s: &str, size: i32, c: Color, bold: bool) {
+        self.text(b, s, size, c, if bold { 1 } else { 0 }, 1);
+    }
+    pub fn icon(&self, b: R, s: &str, size: i32, c: Color) {
+        if s == "folder" {
+            let (x, y) = b.center();
+            let w = size / 2;
+            let h = (size * 3 / 8).max(5);
+            for (p, q) in [
+                ((-w, h), (-w, -h)),
+                ((-w, -h), (-2, -h)),
+                ((-2, -h), (1, 3 - h)),
+                ((1, 3 - h), (w, 3 - h)),
+                ((w, 3 - h), (w, h)),
+                ((w, h), (-w, h)),
+                ((-w, 5 - h), (w, 5 - h)),
+            ] {
+                self.line((p.0 + x, p.1 + y), (q.0 + x, q.1 + y), c, 1.55);
+            }
+        } else {
+            self.text(b, s, size, c, 2, 1)
+        }
+    }
+    pub fn body(&self, b: R, s: &str, size: i32, c: Color) {
+        self.text(b, s, size, c, 0, 2)
+    }
+    fn text(&self, b: R, s: &str, size: i32, c: Color, style: i32, align: i32) {
+        if s.is_empty() || b.w <= 0 || b.h <= 0 {
+            return;
+        }
+        let font_name = match style {
+            2 => "Segoe MDL2 Assets",
+            1 if size < 22 => "Segoe UI Semibold",
+            _ => "Segoe UI",
+        };
+        let layout = RectF {
+            X: b.x as f32,
+            Y: b.y as f32,
+            Width: b.w as f32,
+            Height: b.h as f32,
+        };
+        unsafe {
+            let mut family = null_mut();
+            let mut font = null_mut();
+            let mut fmt = null_mut();
+            let mut br = null_mut();
+            if GdipCreateFontFamilyFromName(wide(font_name).as_ptr(), null_mut(), &mut family) != 0
+            {
+                return;
+            }
+            GdipCreateFont(
+                family,
+                size as f32,
+                if style == 1 && size >= 22 { 1 } else { 0 },
+                UnitPixel,
+                &mut font,
+            );
+            GdipCreateStringFormat(
+                if align == 2 {
+                    StringFormatFlagsLineLimit
+                } else {
+                    StringFormatFlagsNoWrap
+                },
+                0,
+                &mut fmt,
+            );
+            GdipSetStringFormatAlign(
+                fmt,
+                if align == 1 {
+                    StringAlignmentCenter
+                } else {
+                    StringAlignmentNear
+                },
+            );
+            GdipSetStringFormatLineAlign(
+                fmt,
+                if align == 2 {
+                    StringAlignmentNear
+                } else {
+                    StringAlignmentCenter
+                },
+            );
+            GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
+            GdipCreateSolidFill(c, &mut br);
+            GdipDrawString(self.g, wide(s).as_ptr(), -1, font, &layout, fmt, br.cast());
+            GdipDeleteBrush(br.cast());
+            GdipDeleteStringFormat(fmt);
+            GdipDeleteFont(font);
+            GdipDeleteFontFamily(family);
+        }
+    }
+}

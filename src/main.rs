@@ -1,0 +1,338 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod app;
+mod draw;
+mod library;
+mod platform;
+mod sky;
+mod store;
+mod ui;
+use app::{Action, App, Page, WAKE};
+use draw::{Canvas, Engine};
+use std::{
+    mem::size_of,
+    ptr::{null, null_mut},
+};
+use windows_sys::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::LibraryLoader::GetModuleHandleW,
+    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+};
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain([0]).collect()
+}
+
+const CLOSE: u32 = WM_APP + 2;
+const MOUSE_LEAVE: u32 = 0x02a3;
+
+unsafe extern "system" fn procedure(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    match msg {
+        WM_DESTROY => {
+            PostQuitMessage(0);
+            0
+        }
+        WM_ERASEBKGND => 1,
+        WM_CLOSE => {
+            PostMessageW(hwnd, CLOSE, 0, 0);
+            0
+        }
+        WM_GETMINMAXINFO => {
+            let m = &mut *(lp as *mut MINMAXINFO);
+            m.ptMinTrackSize = POINT { x: 812, y: 560 };
+            0
+        }
+        WM_DPICHANGED => {
+            let r = &*(lp as *const RECT);
+            SetWindowPos(
+                hwnd,
+                null_mut(),
+                r.left,
+                r.top,
+                r.right - r.left,
+                r.bottom - r.top,
+                SWP_NOACTIVATE | SWP_NOZORDER,
+            );
+            0
+        }
+        WM_SIZE => {
+            InvalidateRect(hwnd, null(), 0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wp, lp),
+    }
+}
+
+fn keyboard(app: &mut App, key: u16, ctrl: bool) {
+    use Action::*;
+    if key == VK_ESCAPE {
+        if app.options {
+            app.act(Options)
+        } else if app.page == Page::Settings {
+            app.act(Done)
+        } else if app.page == Page::Artwork {
+            app.act(Back)
+        } else if app.typing || !app.query.is_empty() {
+            app.act(Clear)
+        } else if app.grid_focus {
+            app.act(GridBack)
+        }
+        return;
+    }
+    match app.page {
+        Page::Folder if key == VK_RETURN => app.act(if app.cfg.folders.is_empty() {
+            PickFolder
+        } else {
+            Next
+        }),
+        Page::Artwork if key == VK_RETURN => app.act(Finish),
+        Page::Library if !app.options => match key {
+            0x4b | 0x46 if ctrl => app.act(Search),
+            VK_F5 => app.act(Scan),
+            VK_RETURN if app.typing => app.typing = false,
+            VK_RETURN if !app.order.is_empty() => app.act(Play(app.selected)),
+            VK_UP => app.navigate(-(app.cols as i32)),
+            VK_DOWN => app.navigate(app.cols as i32),
+            VK_LEFT if !app.typing => app.navigate(-1),
+            VK_RIGHT if !app.typing => app.navigate(1),
+            VK_BACK if app.typing => {
+                app.query.pop();
+                app.reorder()
+            }
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+fn main() {
+    unsafe {
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let _ = windows::Win32::System::Com::CoInitializeEx(
+            None,
+            windows::Win32::System::Com::COINIT_APARTMENTTHREADED,
+        );
+        let _engine = Engine::start();
+        let name = wide("OrbitLibraryWindow");
+        let previous = FindWindowW(name.as_ptr(), null());
+        if !previous.is_null() {
+            ShowWindow(previous, SW_RESTORE);
+            SetForegroundWindow(previous);
+            return;
+        }
+        let instance = GetModuleHandleW(null());
+        let class = WNDCLASSW {
+            hInstance: instance,
+            lpszClassName: name.as_ptr(),
+            lpfnWndProc: Some(procedure),
+            hIcon: LoadIconW(instance, std::ptr::without_provenance(1)),
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            style: CS_HREDRAW | CS_VREDRAW,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return;
+        }
+        let scale = GetDpiForSystem() as f32 / 96.;
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let w = ((1240. * scale) as i32).min(sw - 50);
+        let h = ((820. * scale) as i32).min(sh - 90);
+        let hwnd = CreateWindowExW(
+            0,
+            name.as_ptr(),
+            wide("Orbit  |  Game Launcher").as_ptr(),
+            WS_OVERLAPPEDWINDOW,
+            (sw - w) / 2,
+            (sh - h) / 2 - 16,
+            w,
+            h,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            return;
+        }
+        let cfg = match library::Config::load(&library::home().join("library.tsv")) {
+            Ok(v) => v,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+            Err(e) => {
+                MessageBoxW(
+                    hwnd,
+                    wide(&format!("Cannot open your library. {e}")).as_ptr(),
+                    wide("Orbit").as_ptr(),
+                    MB_ICONERROR,
+                );
+                return;
+            }
+        };
+        let mut app = App::new(hwnd, cfg);
+        if app.page == Page::Library {
+            app.scan()
+        }
+        let mut theme = 99;
+        let mut animation = false;
+        let mut timed = false;
+        let mut scale = scale;
+        let mut down = Action::None;
+        let mut frame: Option<(i32, i32, f32, Canvas)> = None;
+        ShowWindow(hwnd, SW_SHOW);
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+            if msg.hwnd != hwnd {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+                continue;
+            }
+            let lp = msg.lParam;
+            let point = (
+                ((lp as i16) as f32 / scale) as i32,
+                (((lp >> 16) as i16) as f32 / scale) as i32,
+            );
+            let mut redraw = true;
+            match msg.message {
+                WM_PAINT => {
+                    let mut ps = PAINTSTRUCT::default();
+                    let dc = BeginPaint(hwnd, &mut ps);
+                    let mut rect = RECT::default();
+                    GetClientRect(hwnd, &mut rect);
+                    let (w, h) = (rect.right, rect.bottom);
+                    if w > 0 && h > 0 && !dc.is_null() && IsIconic(hwnd) == 0 {
+                        scale = (GetDpiForWindow(hwnd) as f32 / 96.)
+                            .min(w as f32 / 920.)
+                            .min(h as f32 / 590.);
+                        if !frame
+                            .as_ref()
+                            .is_some_and(|v| v.0 == w && v.1 == h && v.2 == scale)
+                        {
+                            frame = Some((w, h, scale, Canvas::new(w, h, scale)));
+                        }
+                        let c = &frame.as_ref().unwrap().3;
+                        ui::render(&mut app, c);
+                        c.present(dc);
+                    }
+                    EndPaint(hwnd, &ps);
+                    redraw = false;
+                }
+                WM_MOUSEMOVE | MOUSE_LEAVE => {
+                    let pos = if msg.message == MOUSE_LEAVE {
+                        (-1, -1)
+                    } else {
+                        point
+                    };
+                    redraw = app.pointer(pos);
+                    if msg.message == WM_MOUSEMOVE {
+                        let mut event = TRACKMOUSEEVENT {
+                            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        TrackMouseEvent(&mut event);
+                        SetCursor(LoadCursorW(
+                            null_mut(),
+                            if app.hover == Action::None {
+                                IDC_ARROW
+                            } else {
+                                IDC_HAND
+                            },
+                        ));
+                    }
+                }
+                WM_LBUTTONDOWN => {
+                    down = app.hit(point);
+                    redraw = false
+                }
+                WM_LBUTTONUP => {
+                    let a = app.hit(point);
+                    if a == down {
+                        app.act(a)
+                    }
+                    down = Action::None;
+                }
+                WM_MOUSEWHEEL => {
+                    let direction = ((msg.wParam >> 16) as i16).signum() as i32;
+                    if app.page == Page::Settings {
+                        app.act(if direction > 0 {
+                            Action::Prev
+                        } else {
+                            Action::More
+                        })
+                    } else if app.page == Page::Library && !app.grid_focus && !app.options {
+                        app.scroll = (app.scroll
+                            - direction * if app.cfg.list { 112 } else { 128 })
+                        .clamp(0, app.max_scroll);
+                        app.pointer((-1, -1));
+                    }
+                }
+                WM_KEYDOWN => {
+                    let ctrl = GetKeyState(VK_CONTROL as i32) < 0;
+                    keyboard(&mut app, msg.wParam as u16, ctrl);
+                    if !ctrl {
+                        TranslateMessage(&msg);
+                    }
+                }
+                WM_CHAR if app.typing => {
+                    if let Some(ch) =
+                        char::from_u32(msg.wParam as u32).filter(|ch| !ch.is_control())
+                    {
+                        if app.query.len() < 160 {
+                            app.query.push(ch);
+                            app.reorder()
+                        }
+                    }
+                }
+                WAKE => app.events(),
+                WM_TIMER if msg.wParam == 1 => {
+                    app.lift.retain(|_, m| m.value() > 0.);
+                }
+                WM_TIMER if msg.wParam == 2 => redraw = app.tick(),
+                CLOSE => {
+                    if app.can_close() {
+                        DestroyWindow(hwnd);
+                        break;
+                    }
+                }
+                _ => {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                    redraw = false
+                }
+            }
+            if app.cfg.theme != theme {
+                theme = app.cfg.theme;
+                let value = (theme != 6) as i32;
+                DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE as u32,
+                    (&value as *const i32).cast(),
+                    4,
+                );
+            }
+            if animation != app.animating() {
+                animation = !animation;
+                if animation {
+                    SetTimer(hwnd, 1, 16, None);
+                } else {
+                    KillTimer(hwnd, 1);
+                }
+            }
+            if timed != app.timed() {
+                timed = !timed;
+                if timed {
+                    SetTimer(hwnd, 2, 1000, None);
+                } else {
+                    KillTimer(hwnd, 2);
+                }
+            }
+            if IsIconic(hwnd) != 0 {
+                frame = None;
+                app.cache.reset()
+            } else if redraw {
+                InvalidateRect(hwnd, null(), 0);
+            }
+        }
+        windows::Win32::System::Com::CoUninitialize();
+    }
+}

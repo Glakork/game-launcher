@@ -50,7 +50,7 @@ fn get(url: &str) -> Option<Vec<u8>> {
             null(),
             0,
         ))?;
-        WinHttpSetTimeouts(session.0, 3000, 4000, 4000, 7000);
+        WinHttpSetTimeouts(session.0, 3000, 4000, 4000, 12000);
         let server = Http::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let request = Http::new(WinHttpOpenRequest(
             server.0,
@@ -66,6 +66,11 @@ fn get(url: &str) -> Option<Vec<u8>> {
         if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
             || WinHttpReceiveResponse(request.0, null_mut()) == 0
         {
+            #[cfg(test)]
+            println!(
+                "Request failed for {host}: {}",
+                std::io::Error::last_os_error()
+            );
             return None;
         }
         let mut status = 0u32;
@@ -226,7 +231,40 @@ fn lutris_match(data: &JsonObject, title: &str) -> Option<JsonObject> {
     None
 }
 
-fn lutris(title: &str) -> Option<JsonObject> {
+// Generate the catalog's exact game slug first. A broad text search for a
+// popular title can return hundreds of related entries and time out.
+fn slug(title: &str) -> String {
+    let mut out = String::new();
+    let mut space = false;
+    for ch in title.chars() {
+        if ch.is_ascii_alphanumeric() {
+            if space && !out.is_empty() {
+                out.push('-')
+            }
+            out.push(ch.to_ascii_lowercase());
+            space = false;
+        } else if !matches!(ch, '\'' | '’' | '™' | '®' | '©') {
+            space = true
+        }
+    }
+    if normalize(title) == normalize(&out) {
+        out
+    } else {
+        String::new()
+    }
+}
+
+fn lutris(title: &str, key: &str, active: &impl Fn() -> bool) -> Option<JsonObject> {
+    if !key.is_empty() && active() {
+        if let Some(hit) = json(&format!("https://lutris.net/api/games?games={key}"))
+            .and_then(|data| lutris_match(&data, title))
+        {
+            return Some(hit);
+        }
+    }
+    if !active() {
+        return None;
+    }
     let url = format!("https://lutris.net/api/games?search={}", encoded(title));
     lutris_match(&json(&url)?, title)
 }
@@ -304,14 +342,34 @@ pub fn enrich(g: &Game, source: usize, dir: &Path, active: impl Fn() -> bool) ->
     let icon = dir.join("icon.png");
     // Lutris has independent, cross-store entries and dedicated icons. Standalone
     // games never require an app ID, Steam account, or installed store client.
-    let entry = lutris(&name);
-    if let Some(ref game) = entry {
-        if active() {
-            add_image(&mut art.cover, cover.clone(), &string(game, "coverart"))
+    let mut key = slug(&name);
+    let mut matched = false;
+    if !key.is_empty() && active() {
+        add_image(
+            &mut art.cover,
+            cover.clone(),
+            &format!("https://lutris.net/games/cover/{key}.jpg"),
+        );
+        matched = art.cover.is_some();
+    }
+    if !matched && active() {
+        if let Some(game) = lutris(&name, &key, &active) {
+            key = string(&game, "slug");
+            matched = !key.is_empty()
+                && key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+            if active() {
+                add_image(&mut art.cover, cover.clone(), &string(&game, "coverart"))
+            }
         }
-        if active() {
-            add_image(&mut art.icon, icon, &string(game, "icon_url"))
-        }
+    }
+    if matched && active() {
+        add_image(
+            &mut art.icon,
+            icon,
+            &format!("https://lutris.net/games/icon/{key}.png"),
+        );
     }
     if source == 0 && active() {
         let known_id = if g.record.artwork_title.is_empty() {
@@ -357,10 +415,12 @@ pub fn enrich(g: &Game, source: usize, dir: &Path, active: impl Fn() -> bool) ->
             }
         }
     }
-    if let Some(game) = entry {
-        if active() {
-            add_image(&mut art.hero, hero, &string(&game, "banner_url"))
-        }
+    if matched && active() {
+        add_image(
+            &mut art.hero,
+            hero,
+            &format!("https://lutris.net/games/banner/{key}.jpg"),
+        );
     }
     if active() && (art.hero.is_some() || art.cover.is_some() || art.icon.is_some()) {
         let _ = fs::write(dir.join("partial"), []);
@@ -402,6 +462,10 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(title(&g), "Moon Quest 2");
+        assert_eq!(slug("Portal 2"), "portal-2");
+        assert_eq!(slug("Baldur’s Gate 3"), "baldurs-gate-3");
+        assert_eq!(slug("FINAL FANTASY® VII"), "final-fantasy-vii");
+        assert_eq!(slug("東京 2"), "");
         assert_ne!(cache_dir(&g, 0), cache_dir(&g, 1));
     }
 
@@ -410,7 +474,7 @@ mod tests {
     fn live_artwork() {
         init();
         let dir = std::env::temp_dir().join(format!("orbit-live-{}", std::process::id()));
-        let mut ok = false;
+        let mut ok = 0;
         for name in ["Fortnite", "Minecraft", "Portal 2"] {
             let g = Game {
                 name: name.into(),
@@ -425,7 +489,7 @@ mod tests {
                 art.hero.is_some()
             );
             if art.cover.is_some() && name != "Portal 2" {
-                ok = true
+                ok += 1
             }
             assert_eq!(cached(&folder).cover, art.cover);
         }
@@ -434,7 +498,7 @@ mod tests {
         if dir.is_dir() {
             fs::remove_dir_all(dir).unwrap()
         }
-        assert!(ok, "No independent cover found");
+        assert_eq!(ok, 2, "Both standalone titles should have covers");
         assert_eq!(steam, Some(620));
     }
 }

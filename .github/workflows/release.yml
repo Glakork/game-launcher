@@ -35,9 +35,8 @@ jobs:
           Copy-Item target/release/orbit-launcher.exe Orbit.exe
           $sha = (Get-FileHash Orbit.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$sha  Orbit.exe" | Set-Content SHA256SUMS.txt -Encoding ascii
-      # Keep transient catalog outages separate from deterministic build checks.
+      # Exercise real downloads independently of the deterministic build tests.
       - name: Check live artwork providers with sample titles
-        continue-on-error: true
         timeout-minutes: 2
         run: cargo test --locked --bin orbit-launcher live_artwork -- --ignored --nocapture
       - name: Publish portable executable

@@ -19,7 +19,7 @@ use std::{
 use windows_sys::Win32::{Foundation::HWND, UI::WindowsAndMessaging::*};
 
 pub const WAKE: u32 = WM_APP + 1;
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Tab {
     Appearance,
     Library,
@@ -110,6 +110,11 @@ impl Motion {
         self.start = self.value();
         self.end = end;
         self.at = animate.then(Instant::now);
+    }
+    pub fn restart(&mut self) {
+        if self.at.is_some() {
+            self.at = Some(Instant::now());
+        }
     }
     fn active(&self) -> bool {
         self.at.is_some_and(|t| t.elapsed().as_millis() < 225)
@@ -435,8 +440,10 @@ impl App {
             .iter()
             .position(|&idx| idx == i)
             .unwrap_or_default();
-        self.highlight
-            .to(pos as f32, animate && !self.cfg.reduce_motion);
+        self.highlight.to(
+            pos as f32,
+            self.cfg.list && animate && !self.cfg.reduce_motion,
+        );
         if self.cfg.list || !self.grid_focus {
             let top = pos as i32 / self.cols.max(1) as i32 * self.row;
             if top < self.scroll {
@@ -478,16 +485,6 @@ impl App {
             .rev()
             .find(|(b, _)| b.contains(p))
             .map_or(Action::None, |v| v.1)
-    }
-    pub fn route(&self) -> u8 {
-        match self.page {
-            Page::Folder => 0,
-            Page::Artwork => 1,
-            Page::Library if self.grid_focus => 4,
-            Page::Library if self.cfg.list => 3,
-            Page::Library => 2,
-            Page::Settings => 5,
-        }
     }
     pub fn menu_open(&self) -> bool {
         self.menu.is_some() || self.sort_open

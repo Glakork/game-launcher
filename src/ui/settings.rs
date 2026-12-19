@@ -12,7 +12,7 @@ impl Ui<'_> {
     pub(super) fn settings(&mut self, app: &mut App) {
         let c = self.c;
         let t = self.t;
-        let rail = (c.w * 22 / 100).clamp(213, 316);
+        let rail = settings_rail(c.w);
         let pad = (c.w / 28).clamp(27, 70);
         let w = (c.w - rail - pad * 2).min(1340);
         let x = rail + (c.w - rail - w) / 2;

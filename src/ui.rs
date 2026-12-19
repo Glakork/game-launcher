@@ -1,6 +1,7 @@
 mod focus;
 mod game_menu;
 mod settings;
+mod transition;
 use crate::{
     app::{
         Action::{self, *},
@@ -11,6 +12,7 @@ use crate::{
     library::{now, Game, Slot},
     sky,
 };
+pub use transition::Scene;
 const WHITE: Color = 0xffffffff;
 const PLAY: &str = "\u{e768}";
 const SORT_NAMES: [&str; 4] = ["Name (A–Z)", "Last played", "Playtime", "Sessions"];
@@ -93,6 +95,12 @@ fn last(s: u64) -> String {
     }
 }
 
+fn list_width(w: i32) -> i32 {
+    (w * 28 / 100).clamp(276, 390)
+}
+fn settings_rail(w: i32) -> i32 {
+    (w * 22 / 100).clamp(213, 316)
+}
 pub fn render(app: &mut App, c: &Canvas) {
     let t = Theme::new(app.cfg.theme);
     let mut ui = Ui {
@@ -133,6 +141,31 @@ pub fn render(app: &mut App, c: &Canvas) {
     }
     app.hits = ui.hits;
 }
+// Only repaint the moving selection. The detail artwork and scroll bar
+// stay in the destination canvas throughout the transition.
+pub fn animate_list(app: &mut App, c: &Canvas) -> bool {
+    if !matches!(Scene::capture(app), Scene::List(..))
+        || app.order.is_empty()
+        || app.message.is_some()
+    {
+        return false;
+    }
+    let pane = list_width(c.w);
+    let top = c.h - app.viewport;
+    let rows = r(0, top, pane - 8, app.viewport);
+    let mut ui = Ui {
+        c,
+        t: Theme::new(app.cfg.theme),
+        hover: app.hover,
+        hits: vec![],
+    };
+    let state = c.clip(rows, 0);
+    c.fill(rows, 0, ui.t.surface);
+    ui.list_rows(app, pane, top, top - app.scroll + 5, false);
+    c.restore(state);
+    true
+}
+
 // On animation ticks the back buffer already contains the static grid.
 pub fn animate_covers(app: &mut App, c: &Canvas) -> bool {
     if app.page != Page::Library
@@ -641,11 +674,7 @@ impl Ui<'_> {
             self.detail(app, r(0, 78, w, h - 78), true);
             return;
         }
-        let pane = if app.cfg.list {
-            (w * 28 / 100).clamp(276, 390)
-        } else {
-            w
-        };
+        let pane = if app.cfg.list { list_width(w) } else { w };
         let pad = if app.cfg.list { 21 } else { 34 };
         let header = if app.cfg.list { 86 } else { 88 };
         if app.cfg.list {
@@ -788,57 +817,7 @@ impl Ui<'_> {
         let state = c.clip(r(0, top, pane, h - top), 0);
         let y = top - app.scroll + 5;
         if app.cfg.list {
-            let b = r(
-                12,
-                y + (app.highlight.value() * app.row as f32) as i32,
-                pane - 24,
-                52,
-            );
-            c.grad(
-                b,
-                10,
-                mix(t.surface, t.accent, 0.36),
-                mix(t.surface, t.accent, 0.12),
-                true,
-            );
-            c.fill(r(b.x, b.y + 10, 4, 32), 2, t.hot);
-            for (j, &i) in app.order.iter().enumerate() {
-                let g = &app.games[i];
-                let b = r(12, y + j as i32 * app.row, pane - 24, 52);
-                if b.y + 52 < top || b.y >= h {
-                    continue;
-                }
-                self.hits.push((
-                    r(b.x, b.y.max(top), b.w, b.h - (top - b.y).max(0)),
-                    Select(i),
-                ));
-                app.targets.push((self.hits.last().unwrap().0, i));
-                if self.hover == Select(i) && i != app.selected {
-                    c.fill(b, 10, t.panel)
-                }
-                let icon = r(b.x + 13, b.y + 9, 34, 34);
-                let art = g.image(Slot::Icon).or(g.cover()).or(g.image(Slot::Banner));
-                if let Some(img) = app.cache.get(art, 72) {
-                    c.image(icon, img, 7)
-                } else {
-                    c.fill(icon, 8, t.panel);
-                    c.center(icon, &initials(g.display()), 14, t.hot, true)
-                }
-                c.label(
-                    r(b.x + 57, b.y, b.w - 88, b.h),
-                    g.display(),
-                    15,
-                    if app.selected == i {
-                        t.fg
-                    } else {
-                        mix(t.fg, t.soft, 0.42)
-                    },
-                    true,
-                );
-                if app.status(i).is_some() {
-                    c.fill(r(pane - 39, b.y + 22, 8, 8), 4, 0xff43db94)
-                }
-            }
+            self.list_rows(app, pane, top, y, true);
         } else {
             for j in 0..app.order.len() {
                 let i = app.order[j];
@@ -893,6 +872,64 @@ impl Ui<'_> {
         }
         if app.cfg.list {
             self.detail(app, r(pane + 1, 78, w - pane - 1, h - 78), false)
+        }
+    }
+    fn list_rows(&mut self, app: &mut App, pane: i32, top: i32, y: i32, register: bool) {
+        let c = self.c;
+        let t = self.t;
+        let h = c.h;
+        let b = r(
+            12,
+            y + (app.highlight.value() * app.row as f32) as i32,
+            pane - 24,
+            52,
+        );
+        c.grad(
+            b,
+            10,
+            mix(t.surface, t.accent, 0.36),
+            mix(t.surface, t.accent, 0.12),
+            true,
+        );
+        c.fill(r(b.x, b.y + 10, 4, 32), 2, t.hot);
+        for (j, &i) in app.order.iter().enumerate() {
+            let g = &app.games[i];
+            let b = r(12, y + j as i32 * app.row, pane - 24, 52);
+            if b.y + 52 < top || b.y >= h {
+                continue;
+            }
+            if register {
+                self.hits.push((
+                    r(b.x, b.y.max(top), b.w, b.h - (top - b.y).max(0)),
+                    Select(i),
+                ));
+                app.targets.push((self.hits.last().unwrap().0, i));
+            }
+            if self.hover == Select(i) && i != app.selected {
+                c.fill(b, 10, t.panel)
+            }
+            let icon = r(b.x + 13, b.y + 9, 34, 34);
+            let art = g.image(Slot::Icon).or(g.cover()).or(g.image(Slot::Banner));
+            if let Some(img) = app.cache.get(art, 72) {
+                c.image(icon, img, 7)
+            } else {
+                c.fill(icon, 8, t.panel);
+                c.center(icon, &initials(g.display()), 14, t.hot, true)
+            }
+            c.label(
+                r(b.x + 57, b.y, b.w - 88, b.h),
+                g.display(),
+                15,
+                if app.selected == i {
+                    t.fg
+                } else {
+                    mix(t.fg, t.soft, 0.42)
+                },
+                true,
+            );
+            if app.status(i).is_some() {
+                c.fill(r(pane - 39, b.y + 22, 8, 8), 4, 0xff43db94)
+            }
         }
     }
     fn cover(&mut self, app: &mut App, b: R, i: usize, top: i32) {
@@ -1051,6 +1088,57 @@ mod tests {
             .collect();
         app.reorder();
         app
+    }
+
+    #[test]
+    fn transitions_follow_navigation_and_respect_reduced_motion() {
+        let _engine = Engine::start();
+        let mut app = sample_library(3);
+        let c = Canvas::new(1220, 760, 1.);
+        let grid = Scene::capture(&app);
+        app.act(Select(1));
+        let focus = Scene::capture(&app);
+        let forward = grid.transition(focus, &app, c.w).unwrap();
+        assert!(forward.travel.0 > 0);
+        assert_eq!(forward.pinned, (0, 78));
+        app.go_back();
+        let back = focus.transition(Scene::capture(&app), &app, c.w).unwrap();
+        assert_eq!(back.travel.0, -forward.travel.0);
+        app.cfg.list = true;
+        app.order.reverse();
+        render(&mut app, &c);
+        let old = Scene::capture(&app);
+        app.act(Select(0));
+        let new = Scene::capture(&app);
+        let change = old.transition(new, &app, c.w).unwrap();
+        assert_eq!(change.pinned, (list_width(c.w) + 1, 78));
+        assert!(change.travel.1 > 0);
+        render(&mut app, &c);
+        let hits = app.hits.len();
+        assert!(animate_list(&mut app, &c));
+        assert_eq!(app.hits.len(), hits);
+        app.games[0].art.hero = Some("banner.jpg".into());
+        let loaded = Scene::capture(&app);
+        assert_eq!(new.transition(loaded, &app, c.w).unwrap().travel, (0, 0));
+        app.act(Settings);
+        let settings = Scene::capture(&app);
+        app.act(Section(Tab::Artwork));
+        let tab = Scene::capture(&app);
+        assert_eq!(
+            settings.transition(tab, &app, c.w).unwrap().pinned.0,
+            settings_rail(c.w) + 1
+        );
+        app.cfg.reduce_motion = true;
+        for (a, b) in [
+            (grid, focus),
+            (focus, grid),
+            (old, new),
+            (new, loaded),
+            (settings, tab),
+            (grid, Scene::Menu),
+        ] {
+            assert!(a.transition(b, &app, c.w).is_none());
+        }
     }
 
     #[test]
@@ -1299,6 +1387,18 @@ mod tests {
             format!("{} {}", original.art.description, original.art.description);
         render(&mut app, &c);
         c.png("target/focus-banner.png");
+        let to = Scene::capture(&app);
+        app.go_back();
+        let grid = Canvas::new(c.w, c.h, 1.);
+        render(&mut app, &grid);
+        let effect = Scene::capture(&app).transition(to, &app, c.w).unwrap();
+        let slide = Slide::new(grid, &c, effect);
+        for n in [0, 25, 50, 75, 100] {
+            slide
+                .preview(&c, n as f32 / 100.)
+                .png(&format!("target/transition-{n}.png"));
+        }
+        app.act(Select(2));
         app.cfg.theme = 6;
         app.games[2].name =
             "Astral Vale and the Nine Realms of the Underworld: Definitive Edition".into();

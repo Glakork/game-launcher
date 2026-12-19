@@ -218,7 +218,7 @@ fn main() {
         let mut down = Action::None;
         let mut frame: Option<(i32, i32, f32, Canvas)> = None;
         let mut input = editor::NativeInput::default();
-        let mut route = app.route();
+        let mut scene = ui::Scene::capture(&app);
         let mut slide: Option<Slide> = None;
         ShowWindow(
             hwnd,
@@ -290,16 +290,26 @@ fn main() {
                         if app.page == Page::Settings {
                             scale = scale.max((w as f32 / 1410.).min(h as f32 / 895.).min(1.6));
                         }
-                        let new_route = app.route();
-                        if route != new_route {
-                            slide = None;
-                            if !app.cfg.reduce_motion
-                                && frame.as_ref().is_some_and(|f| f.0 == w && f.1 == h)
-                            {
-                                let old = frame.take().unwrap().3;
-                                slide = Some(Slide::new(old, scale, route, new_route));
+                        let next = ui::Scene::capture(&app);
+                        let mut pending = None;
+                        if scene != next {
+                            let interrupted = slide.take();
+                            if frame.as_ref().is_some_and(|f| f.0 == w && f.1 == h) {
+                                if let Some(effect) =
+                                    scene.transition(next, &app, (w as f32 / scale) as i32)
+                                {
+                                    let old = interrupted
+                                        .map(Slide::into_frame)
+                                        .unwrap_or_else(|| frame.take().unwrap().3);
+                                    let selection = matches!(
+                                        (scene, next),
+                                        (ui::Scene::List(a, _), ui::Scene::List(b, _)) if a != b
+                                    );
+                                    pending = Some((old, effect, selection));
+                                }
                             }
-                            route = new_route;
+                            dirty = true;
+                            scene = next;
                         }
                         if !frame
                             .as_ref()
@@ -316,8 +326,21 @@ fn main() {
                             slide = None;
                             dirty = true;
                         }
-                        if dirty || (slide.is_none() && !ui::animate_covers(&mut app, c)) {
+                        // A slide reuses its fully drawn destination. Only live
+                        // interactions (the list highlight or tilt) need new pixels.
+                        let tick = slide.is_none() || app.animating();
+                        if dirty
+                            || (tick
+                                && !ui::animate_list(&mut app, c)
+                                && !ui::animate_covers(&mut app, c))
+                        {
                             ui::render(&mut app, c);
+                        }
+                        if let Some((previous, effect, selection)) = pending {
+                            slide = Some(Slide::new(previous, c, effect));
+                            if selection {
+                                app.highlight.restart();
+                            }
                         }
                         dirty = false;
                         app.lift.retain(|_, motion| motion.value() > 0.);

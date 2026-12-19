@@ -36,7 +36,7 @@ Choose **Custom artwork** from the right-click menu in Grid or List, or from **�
 | Banner | Game details | 5:2 landscape |
 | Icon | List row | 1:1 square |
 
-Orbit accepts PNG, JPEG, BMP, GIF, TIFF and ICO files up to 36 megapixels. Images are centered and cropped to fit. GIFs display as still images. Each selection saves immediately as a private copy in the `custom` folder. You can move the original. Click **Replace** to choose another image, or click the reset arrow to return just that slot to automatic artwork or a fallback.
+Orbit accepts PNG, JPEG, BMP, GIF, TIFF and ICO files up to 36 megapixels. Orbit fits images to each artwork slot. GIFs display as still images. Each selection saves immediately as a private copy in the `custom` folder. You can move the original. Click **Replace** to choose another image, or click the reset arrow to return just that slot to automatic artwork or a fallback.
 
 Choosing even one custom image pauses all online artwork searches and missing-art notices for that game, including after a rescan or restart. Other slots can still use previously cached art. Reset the last custom image to resume matching with your selected provider. Offline mode always keeps online searches disabled.
 
@@ -44,7 +44,7 @@ Choosing even one custom image pauses all online artwork searches and missing-ar
 
 - **Grid** centers every row at the top of the library, including short rows and search results. Covers lift and tilt toward the pointer. Drag the slider above the grid to resize covers from 60% to 160%. Click the percentage to return to 100%. Click the play button to launch directly, or the cover to see details.
 - **List** animates the selection between titles and opens game details in the right panel.
-- **Game details** keep Play and the **…** menu together. Wide banners fade behind the title. Portrait covers appear in full beside it when there’s no wide banner. Playtime, last played and sessions move below the artwork in smaller windows. **Open folder** takes you to the selected executable’s folder or the Steam installation directory.
+- **Game details** keep Play and the **…** menu together. Orbit uses your custom banner first, then a downloaded banner, then the capsule. Even a square or 4:3 image in the Banner slot gets the large backdrop treatment. Portrait capsules appear in full beside the title. Playtime, last played and sessions move below the artwork in smaller windows. **Open folder** takes you to the selected executable’s folder or the Steam installation directory.
 - Click the current **sort order** in Grid or List and choose Name (A–Z), Last played, Playtime or Sessions. The menu marks your current selection.
 - **Ctrl+K** focuses search. **F5** rescans. Arrow keys select a title and **Enter** launches it.
 - Use the **mouse Back button**, **Alt+Left**, browser Back key or **Esc** to dismiss the topmost menu, exit Settings, or return to the grid with your search intact. Back again clears the search.
@@ -55,7 +55,7 @@ Choosing even one custom image pauses all online artwork searches and missing-ar
 
 ### Settings
 
-Orbit opens at up to 1860 × 1230 logical pixels, capped to the available desktop. Changes save automatically. **Appearance** has nine theme previews, a grid size slider and simpler placeholder covers. Turn on **Reduce motion** to skip hover tilt, the sliding selection and page transitions. **Library** controls the layout, sorting, grid playtime, starting maximized, minimizing on launch and restoring Orbit when the last game exits. The other tabs manage game folders, artwork sources and hidden games.
+Orbit opens at up to 1860 × 1230 logical pixels, capped to the available desktop. Changes save automatically. **Appearance** has nine theme previews, a grid size slider and simpler placeholder covers. Turn on **Reduce motion** to skip hover tilt, selection slides, page transitions and menu fades. **Library** controls the layout, sorting, grid playtime, starting maximized, minimizing on launch and restoring Orbit when the last game exits. The other tabs manage game folders, artwork sources and hidden games.
 
 ### Playtime
 
@@ -66,6 +66,8 @@ To correct your totals, close the game and choose **Edit playtime** or **Edit se
 ## Rendering
 
 Orbit draws text with native Windows fonts, aligns it to physical pixels and displays the back buffer at a 1∶1 scale. Small labels use ClearType and larger headings use grayscale smoothing.
+
+Page transitions begin once the next view is drawn. Back reverses the direction of travel, including during a transition. Switching games in List moves the details alongside the selection highlight. Newly downloaded banners fade in automatically. Orbit releases the extra drawing buffers when the animation ends.
 
 ## Build and test
 

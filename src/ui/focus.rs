@@ -1,4 +1,5 @@
 use super::*;
+use std::path::Path;
 
 const HERO_LIMIT: i32 = 1920;
 const MORE: &str = "\u{e712}";
@@ -348,16 +349,8 @@ impl Ui<'_> {
         let t = self.t;
         let b = layout.hero;
         let state = c.clip(b, 0);
-        let art = [g.image(Slot::Banner), g.cover()]
-            .into_iter()
-            .flatten()
-            .find_map(|path| {
-                cache
-                    .get(Some(path), HERO_LIMIT)
-                    .map(|img| (path, img.aspect()))
-            });
-        if let Some((path, ratio)) = art {
-            if ratio >= 1.45 {
+        if let Some((slot, path, ratio)) = focus_image(g, cache) {
+            if slot == Slot::Banner || ratio >= 1.45 {
                 if let Some(img) = cache.get(Some(path), HERO_LIMIT) {
                     self.banner(layout, img);
                 }
@@ -443,11 +436,13 @@ impl Ui<'_> {
         let b = layout.hero;
         let bg = self.t.bg;
         let ratio = img.aspect();
-        // Keep the artwork's midpoint clear of the title. Very wide banners
-        // stay vertically centered with soft edges as the window grows taller.
-        let w = (b.w * 85 / 100).min((b.h as f32 * ratio) as i32);
-        let h = ((w as f32 / ratio).round() as i32).clamp(1, b.h);
-        let frame = r(b.x + b.w - w, b.y + (b.h - h) / 2, w, h);
+        // Give the banner the full height whenever possible. Limit cropping
+        // near the edges of unusually narrow or panoramic artwork.
+        let visible = ((b.h as f32 * ratio * 1.12).round() as i32).clamp(1, b.w * 9 / 10);
+        let h = ((b.w as f32 * 1.19 / ratio).round() as i32).clamp(1, b.h);
+        // Pan wide key art slightly right to keep its midpoint clear of the title.
+        let w = ((h as f32 * ratio).round() as i32).clamp(visible, visible + b.w / 8);
+        let frame = r(b.x + b.w - visible, b.y + (b.h - h) / 2, w, h);
         c.image(frame, img, 0);
         self.shade_text(layout, frame);
         let clear = alpha(bg, 0);
@@ -462,6 +457,26 @@ impl Ui<'_> {
     }
 }
 
+// The slot is the user's intent. Aspect ratio alone would turn a 4:3
+// banner into a small poster. Try cached artwork if a custom file is broken.
+fn focus_image<'a>(game: &'a Game, cache: &mut Cache) -> Option<(Slot, &'a Path, f32)> {
+    for (slot, cached) in [
+        (Slot::Banner, game.art.hero.as_deref()),
+        (Slot::Capsule, game.art.cover.as_deref()),
+    ] {
+        let custom = game.record.image(slot);
+        for path in [(!custom.as_os_str().is_empty()).then_some(custom), cached]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(img) = cache.get(Some(path), HERO_LIMIT) {
+                return Some((slot, path, img.aspect()));
+            }
+        }
+    }
+    Option::None
+}
+
 fn fit_title(c: &Canvas, name: &str, ideal: i32, width: i32, available: i32) -> (i32, i32) {
     let mut size = ideal;
     loop {
@@ -471,5 +486,46 @@ fn fit_title(c: &Canvas, name: &str, ideal: i32, width: i32, available: i32) -> 
             return (size, h.min(line * 2).min(available.max(line)));
         }
         size = (size - 3).max(25);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn any_banner_beats_a_capsule_and_missing_files_fall_back() {
+        let _engine = Engine::start();
+        let dir =
+            std::env::temp_dir().join(format!("orbit-banners-{}-{}", std::process::id(), now()));
+        std::fs::create_dir(&dir).unwrap();
+        let mut cache = Cache::default();
+        let mut game = Game::default();
+        let file = |name: &str, w, h| {
+            let path = dir.join(name);
+            let art = Canvas::new(w, h, 1.);
+            art.clear(0xff22ccaa);
+            art.png(path.to_str().unwrap());
+            path
+        };
+        let custom = file("user.png", 160, 120);
+        let online = file("online.png", 250, 100);
+        let poster = file("cover.png", 100, 150);
+        game.record.icon = poster.clone();
+        game.record.cover = poster.clone();
+        game.record.banner = custom.clone();
+        game.art.hero = Some(online.clone());
+        let mut chosen =
+            |g: &Game| focus_image(g, &mut cache).map(|(slot, path, _)| (slot, path.to_path_buf()));
+        assert_eq!(chosen(&game), Some((Slot::Banner, custom)));
+        game.record.banner = dir.join("missing.png");
+        assert_eq!(chosen(&game), Some((Slot::Banner, online.clone())));
+        game.record.banner.clear();
+        assert_eq!(chosen(&game), Some((Slot::Banner, online)));
+        game.art.hero = Option::None;
+        assert_eq!(chosen(&game), Some((Slot::Capsule, poster)));
+        game.record.cover.clear();
+        assert!(chosen(&game).is_none());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -2,6 +2,7 @@
 mod app;
 mod draw;
 mod editor;
+mod frame_clock;
 mod library;
 mod platform;
 mod sky;
@@ -12,6 +13,7 @@ use draw::{Canvas, Engine, Slide};
 use std::{
     mem::size_of,
     ptr::{null, null_mut},
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -211,7 +213,7 @@ fn main() {
             app.scan()
         }
         let mut theme = 99;
-        let mut animation = false;
+        let mut clock = frame_clock::FrameClock::new(hwnd);
         let mut dirty = true;
         let mut timed = false;
         let mut scale = scale;
@@ -229,7 +231,18 @@ fn main() {
             },
         );
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+        while clock.message(hwnd, &mut msg, || {
+            if dirty || slide.is_some() {
+                None
+            } else {
+                ui::cover_damage(&app).map(|b| RECT {
+                    left: (b.x as f32 * scale).floor() as i32,
+                    top: (b.y as f32 * scale).floor() as i32,
+                    right: ((b.x + b.w) as f32 * scale).ceil() as i32,
+                    bottom: ((b.y + b.h) as f32 * scale).ceil() as i32,
+                })
+            }
+        }) {
             // Back works even when the native text editor has focus.
             if msg.hwnd == input.handle
                 && !input.handle.is_null()
@@ -262,6 +275,7 @@ fn main() {
                     input.close();
                     SetFocus(hwnd);
                 }
+                dirty = true;
                 InvalidateRect(hwnd, null(), 0);
                 continue;
             }
@@ -276,8 +290,16 @@ fn main() {
                 (((lp >> 16) as i16) as f32 / scale) as i32,
             );
             let mut redraw = true;
+            if matches!(
+                msg.message,
+                WM_DISPLAYCHANGE | WM_DPICHANGED | WM_EXITSIZEMOVE
+            ) {
+                clock.refresh(hwnd);
+            }
             match msg.message {
                 WM_PAINT => {
+                    let mut started = Instant::now();
+                    let mut moving = app.animating();
                     let mut ps = PAINTSTRUCT::default();
                     let dc = BeginPaint(hwnd, &mut ps);
                     let mut rect = RECT::default();
@@ -293,6 +315,7 @@ fn main() {
                         let next = ui::Scene::capture(&app);
                         let mut pending = None;
                         if scene != next {
+                            clock.stop();
                             let interrupted = slide.take();
                             if frame.as_ref().is_some_and(|f| f.0 == w && f.1 == h) {
                                 if let Some(effect) =
@@ -319,16 +342,15 @@ fn main() {
                             frame = Some((w, h, scale, Canvas::new(w, h, scale)));
                         }
                         let c = &frame.as_ref().unwrap().3;
+                        let tick = moving || (slide.is_none() && clock.pending());
                         if slide
                             .as_ref()
                             .is_some_and(|s| s.finished(c) || app.cfg.reduce_motion)
                         {
                             slide = None;
-                            dirty = true;
                         }
                         // A slide reuses its fully drawn destination. Only live
                         // interactions (the list highlight or tilt) need new pixels.
-                        let tick = slide.is_none() || app.animating();
                         if dirty
                             || (tick
                                 && !ui::animate_list(&mut app, c)
@@ -338,6 +360,8 @@ fn main() {
                         }
                         if let Some((previous, effect, selection)) = pending {
                             slide = Some(Slide::new(previous, c, effect));
+                            started = Instant::now();
+                            moving = app.animating();
                             if selection {
                                 app.highlight.restart();
                             }
@@ -361,6 +385,11 @@ fn main() {
                         }
                     }
                     EndPaint(hwnd, &ps);
+                    if moving || slide.is_some() {
+                        clock.schedule(started);
+                    } else {
+                        clock.stop();
+                    }
                     redraw = false;
                 }
                 WM_MOUSEMOVE | MOUSE_LEAVE => {
@@ -374,7 +403,21 @@ fn main() {
                             app.drag_scale(point.0);
                         }
                     } else {
+                        let before = app.hover;
                         redraw = app.pointer(pos);
+                        // Moving straight between covers only changes the cards.
+                        // Keep large grids out of the full repaint path.
+                        let card =
+                            |a| matches!(a, Action::Select(_) | Action::Play(_) | Action::None);
+                        if redraw
+                            && !app.cfg.reduce_motion
+                            && card(before)
+                            && card(app.hover)
+                            && matches!(scene, ui::Scene::Grid)
+                            && app.animating()
+                        {
+                            redraw = false;
+                        }
                     }
                     if msg.message == WM_MOUSEMOVE {
                         let mut event = TRACKMOUSEEVENT {
@@ -472,7 +515,6 @@ fn main() {
                     }
                 }
                 WAKE => app.events(),
-                WM_TIMER if msg.wParam == 1 => {}
                 WM_TIMER if msg.wParam == 2 => redraw = app.tick(),
                 CLOSE => {
                     if app.can_close() {
@@ -500,17 +542,6 @@ fn main() {
                     4,
                 );
             }
-            if IsIconic(hwnd) != 0 {
-                slide = None;
-            }
-            if animation != (app.animating() || slide.is_some()) {
-                animation = !animation;
-                if animation {
-                    SetTimer(hwnd, 1, 16, None);
-                } else {
-                    KillTimer(hwnd, 1);
-                }
-            }
             if timed != app.timed() {
                 timed = !timed;
                 if timed {
@@ -520,10 +551,19 @@ fn main() {
                 }
             }
             if IsIconic(hwnd) != 0 {
+                clock.stop();
+                slide = None;
                 frame = None;
                 app.cache.reset()
             } else if redraw {
-                dirty |= msg.message != WM_TIMER || msg.wParam != 1;
+                dirty = true;
+                // Coalesce pointer samples until the next paint. Clicks, Back
+                // and key presses always request an immediate frame.
+                if msg.message != WM_MOUSEMOVE || !clock.pending() || app.dragging {
+                    InvalidateRect(hwnd, null(), 0);
+                }
+            } else if !clock.pending() && app.animating() && msg.message != WM_PAINT {
+                // A new tilt can start without a change in the hovered game.
                 InvalidateRect(hwnd, null(), 0);
             }
         }

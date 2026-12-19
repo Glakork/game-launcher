@@ -166,6 +166,28 @@ pub fn animate_list(app: &mut App, c: &Canvas) -> bool {
     true
 }
 
+// Keep desktop transfers small while a cover moves. Include the old card
+// as it settles and the new card as it rises, with space for glow and tilt.
+pub fn cover_damage(app: &App) -> Option<R> {
+    if !matches!(Scene::capture(app), Scene::Grid) || app.message.is_some() || app.lift.is_empty() {
+        return Option::None;
+    }
+    app.cards
+        .iter()
+        .filter(|(_, i)| app.lift.contains_key(i))
+        .map(|(b, _)| b.grow(14))
+        .reduce(|a, b| {
+            let x = a.x.min(b.x);
+            let y = a.y.min(b.y);
+            r(
+                x,
+                y,
+                (a.x + a.w).max(b.x + b.w) - x,
+                (a.y + a.h).max(b.y + b.h) - y,
+            )
+        })
+}
+
 // On animation ticks the back buffer already contains the static grid.
 pub fn animate_covers(app: &mut App, c: &Canvas) -> bool {
     if app.page != Page::Library
@@ -939,7 +961,7 @@ impl Ui<'_> {
         let card = if app.cfg.reduce_motion {
             b
         } else {
-            b.grow((amt * 5.) as i32)
+            b.grow((amt * 5.).round() as i32)
         };
         let g = &app.games[i];
         if amt > 0. {
@@ -1099,11 +1121,11 @@ mod tests {
         app.act(Select(1));
         let focus = Scene::capture(&app);
         let forward = grid.transition(focus, &app, c.w).unwrap();
-        assert!(forward.travel.0 > 0);
+        assert!(forward.rise > 0 && !forward.dismiss);
         assert_eq!(forward.pinned, (0, 78));
         app.go_back();
         let back = focus.transition(Scene::capture(&app), &app, c.w).unwrap();
-        assert_eq!(back.travel.0, -forward.travel.0);
+        assert!(back.dismiss && back.rise > 0);
         app.cfg.list = true;
         app.order.reverse();
         render(&mut app, &c);
@@ -1112,14 +1134,14 @@ mod tests {
         let new = Scene::capture(&app);
         let change = old.transition(new, &app, c.w).unwrap();
         assert_eq!(change.pinned, (list_width(c.w) + 1, 78));
-        assert!(change.travel.1 > 0);
+        assert!(change.rise > 0);
         render(&mut app, &c);
         let hits = app.hits.len();
         assert!(animate_list(&mut app, &c));
         assert_eq!(app.hits.len(), hits);
         app.games[0].art.hero = Some("banner.jpg".into());
         let loaded = Scene::capture(&app);
-        assert_eq!(new.transition(loaded, &app, c.w).unwrap().travel, (0, 0));
+        assert_eq!(new.transition(loaded, &app, c.w).unwrap().rise, 0);
         app.act(Settings);
         let settings = Scene::capture(&app);
         app.act(Section(Tab::Artwork));

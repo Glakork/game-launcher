@@ -58,32 +58,34 @@ impl Scene {
         } else {
             (0, 0)
         };
-        let (ms, travel) = match (self, next) {
-            (CustomArt, _) | (_, CustomArt) => (180, (0, 0)),
-            (Menu, _) | (_, Menu) => (130, (0, 0)),
+        let (ms, rise) = match (self, next) {
+            (CustomArt, _) | (_, CustomArt) => (120, 0),
+            (Menu, _) | (_, Menu) => (90, 0),
             (Settings(_), Settings(_)) => {
                 pinned.0 = settings_rail(width) + 1;
-                (235, (0, 30 * direction))
+                (140, 12 * direction)
             }
             (List(a, _), List(b, _)) => {
                 pinned.0 = list_width(width) + 1;
                 if a == b {
-                    (240, (0, 0))
+                    (135, 0)
                 } else {
-                    // Use visible order for recently played and other custom sorts.
+                    // Follow visible order even when sorted by last played.
                     let index = |i| app.order.iter().position(|&g| g == i);
-                    (260, (0, if index(b) > index(a) { 36 } else { -36 }))
+                    (150, if index(b) > index(a) { 16 } else { -16 })
                 }
             }
-            (Focus(a, _), Focus(b, _)) if a == b => (240, (0, 0)),
-            (Grid, Focus(..)) | (Focus(..), Grid) => (360, (88 * direction, 0)),
-            _ => (295, (56 * direction, 0)),
+            (Focus(..), Focus(..)) => (135, 0),
+            // The game is the moving surface in both directions. Grid stays put.
+            (Grid, Focus(..)) => (185, 40),
+            (Focus(..), Grid) => (145, 32),
+            _ => (165, 20 * direction),
         };
         Some(Transition {
             duration: Duration::from_millis(ms),
             pinned,
-            travel,
-            background: Theme::new(app.cfg.theme).bg,
+            rise,
+            dismiss: matches!((self, next), (Focus(..), Grid)),
         })
     }
 }

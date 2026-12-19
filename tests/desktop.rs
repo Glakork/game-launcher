@@ -164,6 +164,12 @@ fn self_contained_desktop() {
         }
         let cx = rect.right as f32 / scale / 2.;
         let cy = rect.bottom as f32 / scale / 2.;
+        // Reverse a game entrance part way through. The grid must still
+        // accept the next click and the subsequent artwork and editing steps.
+        click(cx, 205.);
+        wait(95);
+        PostMessageW(window, WM_XBUTTONUP, 1 << 16, 0);
+        wait(280);
         let edit = |x: f32, row: f32, value: &str| {
             PostMessageW(window, WM_RBUTTONUP, 0, pos(x, 205.));
             wait(250);

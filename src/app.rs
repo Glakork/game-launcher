@@ -95,21 +95,32 @@ enum Event {
 
 #[derive(Default)]
 pub struct Motion {
+    duration: Duration,
     start: f32,
     end: f32,
     at: Option<Instant>,
 }
 impl Motion {
     pub fn value(&self) -> f32 {
-        let t = self
-            .at
-            .map_or(1., |at| (at.elapsed().as_secs_f32() / 0.225).min(1.));
+        let t = self.at.map_or(1., |at| {
+            (at.elapsed().as_secs_f32() / self.duration.as_secs_f32()).min(1.)
+        });
         self.end + (self.start - self.end) * (1. - t).powi(3)
     }
     pub fn to(&mut self, end: f32, animate: bool) {
+        self.retarget(end, animate, 145)
+    }
+    fn track(&mut self, end: f32) {
+        self.retarget(end, true, 85)
+    }
+    fn retarget(&mut self, end: f32, animate: bool, ms: u64) {
+        if animate && self.end == end {
+            return;
+        }
         self.start = self.value();
         self.end = end;
-        self.at = animate.then(Instant::now);
+        self.duration = Duration::from_millis(ms);
+        self.at = (animate && self.start != end).then(Instant::now);
     }
     pub fn restart(&mut self) {
         if self.at.is_some() {
@@ -117,7 +128,7 @@ impl Motion {
         }
     }
     fn active(&self) -> bool {
-        self.at.is_some_and(|t| t.elapsed().as_millis() < 225)
+        self.at.is_some_and(|t| t.elapsed() < self.duration)
     }
 }
 
@@ -558,8 +569,8 @@ impl App {
                 if let Some((b, i)) = self.cards.iter().find(|(_, i)| Some(*i) == card(next)) {
                     let (x, y) = self.tilt.entry(*i).or_default();
                     let (cx, cy) = b.center();
-                    x.to((2. * (p.0 - cx) as f32 / b.w as f32).clamp(-1., 1.), true);
-                    y.to((2. * (p.1 - cy) as f32 / b.h as f32).clamp(-1., 1.), true);
+                    x.track((2. * (p.0 - cx) as f32 / b.w as f32).clamp(-1., 1.));
+                    y.track((2. * (p.1 - cy) as f32 / b.h as f32).clamp(-1., 1.));
                 }
             }
         }

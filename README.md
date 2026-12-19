@@ -67,7 +67,9 @@ To correct your totals, close the game and choose **Edit playtime** or **Edit se
 
 Orbit draws text with native Windows fonts, aligns it to physical pixels and displays the back buffer at a 1∶1 scale. Small labels use ClearType and larger headings use grayscale smoothing.
 
-Page transitions begin once the next view is drawn. Back reverses the direction of travel, including during a transition. Switching games in List moves the details alongside the selection highlight. Newly downloaded banners fade in automatically. Orbit releases the extra drawing buffers when the animation ends.
+Opening a game from Grid brings its details up from below in 185 ms. Back lowers the page in 145 ms, revealing the grid where you left it. You can reverse the transition before it finishes. List selections and settings tabs use shorter movements, and menus fade in place.
+
+Orbit schedules animation frames at the window’s monitor refresh rate (30–240 Hz). On older Windows builds it can fall back to a timed message wait. It only repaints moving covers during hover. Once motion stops, Orbit releases the transition buffers and stops requesting animation frames.
 
 ## Build and test
 

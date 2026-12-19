@@ -1,3 +1,4 @@
+mod focus;
 mod game_menu;
 mod settings;
 use crate::{
@@ -839,13 +840,11 @@ impl Ui<'_> {
                 }
             }
         } else {
-            let inset = if app.order.len() >= app.cols {
-                (usable % step) / 2
-            } else {
-                0
-            };
             for j in 0..app.order.len() {
                 let i = app.order[j];
+                let start = j / app.cols * app.cols;
+                let count = (app.order.len() - start).min(app.cols) as i32;
+                let inset = (usable - count * step) / 2;
                 let b = r(
                     pad + inset + (j % app.cols) as i32 * step,
                     y + 7 + (j / app.cols) as i32 * app.row,
@@ -914,7 +913,7 @@ impl Ui<'_> {
         if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), 432) {
             c.image(card, img, 13)
         } else {
-            self.placeholder(card, g, &mut app.cache, false, app.cfg.plain_covers);
+            self.placeholder(card, g, &mut app.cache, app.cfg.plain_covers);
         }
         c.stroke(
             card,
@@ -970,7 +969,7 @@ impl Ui<'_> {
             c.tilt(card, top, x.value(), y.value(), amt);
         }
     }
-    fn placeholder(&self, b: R, g: &Game, cache: &mut Cache, wide: bool, plain: bool) {
+    fn placeholder(&self, b: R, g: &Game, cache: &mut Cache, plain: bool) {
         let c = self.c;
         let hash = g
             .name
@@ -986,11 +985,7 @@ impl Ui<'_> {
         ][hash % 6];
         let state = c.clip(b, 13);
         c.grad(b, 0, a, z, false);
-        let (x, y) = if wide {
-            (b.x + b.w * 73 / 100, b.y + b.h * 42 / 100)
-        } else {
-            (b.center().0, b.y + b.h * if plain { 50 } else { 40 } / 100)
-        };
+        let (x, y) = (b.center().0, b.y + b.h * if plain { 50 } else { 40 } / 100);
         for k in 0..8 {
             let d = 54 + k * 21;
             c.stroke(r(x - d, y - d, d * 2, d * 2), d, 0x25ffffff, 1.);
@@ -1020,7 +1015,7 @@ impl Ui<'_> {
                 true,
             )
         }
-        if !wide && !plain {
+        if !plain {
             c.center(
                 r(b.x + 8, b.y + b.h * 67 / 100, b.w - 16, 48),
                 g.display(),
@@ -1030,117 +1025,6 @@ impl Ui<'_> {
             )
         }
         c.restore(state);
-    }
-
-    fn detail(&mut self, app: &mut App, b: R, back: bool) {
-        let c = self.c;
-        let t = self.t;
-        let i = app.selected;
-        let g = &app.games[i];
-        let x = b.x + 34;
-        let width = b.w - 68;
-        let hh = (b.h * 52 / 100).min(b.h - 275).max(190);
-        let hero = r(b.x, b.y, b.w, hh);
-        app.targets.push((b, i));
-        if let Some(img) = app.cache.get(g.image(Slot::Banner).or(g.cover()), 1440) {
-            c.image(hero, img, 0);
-        } else {
-            self.placeholder(hero, g, &mut app.cache, true, false)
-        }
-        c.grad(hero, 0, 0x38100523, 0x02000000, true);
-        c.grad(
-            r(hero.x, hero.y + hh / 5, hero.w, hh - hh / 5),
-            0,
-            0,
-            0xfb090611,
-            false,
-        );
-        if back {
-            let bb = r(x, b.y + 24, 139, 38);
-            self.hits.push((bb, GridBack));
-            c.fill(
-                bb,
-                10,
-                if self.hover == GridBack {
-                    0xed241e35
-                } else {
-                    0xb6120c20
-                },
-            );
-            c.icon(r(x + 6, bb.y, 32, 38), LEFT, 16, WHITE);
-            c.label(r(x + 39, bb.y, 94, 38), "Back to grid", 14, WHITE, true);
-        }
-        let y = b.y + hh;
-        let source = if g.target().is_some() {
-            "WINDOWS"
-        } else {
-            "STEAM"
-        };
-        c.label(r(x, y - 110, width, 27), source, 13, 0xffe1d9ff, true);
-        let fs = if g.display().chars().count() > 27 || width < 625 {
-            31
-        } else {
-            41
-        };
-        c.label(
-            r(x - 3, y - 86, width + 6, 64),
-            g.display(),
-            fs,
-            WHITE,
-            true,
-        );
-        let action_y = y + 22;
-        self.button(
-            r(x, action_y, 149, 48),
-            Play(i),
-            app.status(i).unwrap_or("Play"),
-            PLAY,
-            true,
-        );
-        self.tool(
-            r(x + width - 46, action_y, 46, 48),
-            Options,
-            "\u{e712}",
-            app.menu.is_some(),
-        );
-        let inline = width >= 685;
-        let stat_x = x + if inline { 189 } else { 0 };
-        let stat_y = action_y + if inline { 0 } else { 72 };
-        let col = (if inline { width - 246 } else { width } / 3).min(192);
-        for (j, (icon, label, value)) in [
-            (CLOCK, "Playtime", duration(g.record.seconds)),
-            ("\u{e787}", "Last played", last(g.record.last)),
-            ("\u{e7fc}", "Sessions", g.record.sessions.to_string()),
-        ]
-        .iter()
-        .enumerate()
-        {
-            let sx = stat_x + j as i32 * col;
-            c.icon(r(sx, stat_y + 1, 24, 46), icon, 19, t.soft);
-            c.label(r(sx + 33, stat_y, col - 37, 21), label, 13, t.soft, false);
-            c.label(r(sx + 33, stat_y + 21, col - 37, 26), value, 16, t.fg, true);
-        }
-        let y = stat_y + 70;
-        c.fill(r(x, y, width, 1), 0, t.edge);
-        if !g.art.description.is_empty() {
-            c.label(r(x, y + 23, width, 28), "About this game", 17, t.fg, true);
-            c.body(
-                r(x, y + 58, width.min(940), b.y + b.h - y - 68),
-                &g.art.description,
-                15,
-                t.soft,
-            );
-        } else {
-            c.label(r(x, y + 23, width, 28), "Installation", 17, t.fg, true);
-            c.icon(r(x, y + 57, 22, 24), FOLDER, 17, t.soft);
-            c.label(
-                r(x + 27, y + 57, width - 30, 24),
-                &g.target().unwrap_or(&g.dir).display().to_string(),
-                14,
-                t.soft,
-                false,
-            );
-        }
     }
 }
 fn initials(name: &str) -> String {
@@ -1155,6 +1039,93 @@ fn initials(name: &str) -> String {
 mod tests {
     use super::*;
     use crate::library::Config;
+    fn sample_library(count: usize) -> App {
+        let mut app = App::new(std::ptr::null_mut(), Config::default());
+        app.page = Page::Library;
+        app.games = (0..count)
+            .map(|i| Game {
+                name: format!("Game {i}"),
+                dir: format!(r"D:\Games\Game {i}").into(),
+                ..Default::default()
+            })
+            .collect();
+        app.reorder();
+        app
+    }
+
+    #[test]
+    fn centered_grid_handles_partial_rows_zoom_search_and_navigation() {
+        let _engine = Engine::start();
+        let mut app = sample_library(7);
+        let c = Canvas::new(1220, 1024, 1.);
+        render(&mut app, &c);
+        assert_eq!(app.cols, 5);
+        assert_eq!(app.cards.len(), 7);
+        for row in app.cards.chunks(app.cols) {
+            let first = row[0].0;
+            let last = row.last().unwrap().0;
+            assert!((first.x - (c.w - last.x - last.w)).abs() <= 1);
+            for &(card, i) in row {
+                assert_eq!(app.hit((card.x + 10, card.y + 20)), Select(i));
+            }
+        }
+        app.selected = 5;
+        app.navigate(-5);
+        assert_eq!(app.selected, 1);
+        app.navigate(5);
+        assert_eq!(app.selected, 5);
+        app.selected = 4;
+        app.navigate(5);
+        assert_eq!(app.selected, 6);
+        let top = app.cards[0].0.y;
+        app.query = "Game 3".into();
+        app.reorder();
+        for zoom in [-40, 0, 60] {
+            app.cfg.zoom = zoom;
+            render(&mut app, &c);
+            assert_eq!(app.cards.len(), 1);
+            let (card, i) = app.cards[0];
+            assert_eq!(i, 3);
+            assert_eq!(card.y, top);
+            assert!((card.center().0 - c.w / 2).abs() <= 1);
+            assert_eq!(app.hit((c.w / 2, top + 20)), Select(3));
+            assert_ne!(app.hit((45, top + 20)), Select(3));
+        }
+    }
+
+    #[test]
+    fn focus_actions_are_reachable_at_desktop_and_compact_sizes() {
+        let _engine = Engine::start();
+        let mut app = sample_library(1);
+        let game = &mut app.games[0];
+        game.name = "A long game title with an expanded subtitle and edition".into();
+        game.art.description = "Additional details about this game. ".repeat(12);
+        for (w, h, dpi) in [(1835, 1190, 1.), (1220, 760, 1.), (1150, 738, 1.25)] {
+            let c = Canvas::new(w, h, dpi);
+            for list in [false, true] {
+                app.cfg.list = list;
+                app.act(Select(0));
+                render(&mut app, &c);
+                assert_eq!(app.hits.iter().any(|(_, a)| *a == GridBack), !list);
+                assert!(!app.hits.iter().any(|(_, a)| *a == Artwork));
+                for action in [Play(0), Explore, Options] {
+                    let b = app.hits.iter().find(|(_, a)| *a == action).unwrap().0;
+                    assert!(b.x >= 0 && b.y >= 78 && b.x + b.w <= c.w && b.y + b.h <= c.h);
+                    assert_eq!(app.hit(b.center()), action);
+                }
+                app.act(Options);
+                render(&mut app, &c);
+                let art = app.hits.iter().find(|(_, a)| *a == Artwork).unwrap().0;
+                assert_eq!(app.hit(art.center()), Artwork);
+                app.go_back();
+                if !list {
+                    app.go_back();
+                    assert!(!app.grid_focus);
+                }
+            }
+        }
+    }
+
     #[test]
     #[ignore = "Local visual review using generated placeholders"]
     fn previews() {
@@ -1206,6 +1177,7 @@ mod tests {
         ] {
             let mut g = Game {
                 name: name.into(),
+                dir: format!(r"D:\Games\{name}").into(),
                 steam: Some(id),
                 ..Default::default()
             };
@@ -1304,7 +1276,43 @@ mod tests {
         app.act(Select(2));
         render(&mut app, &c);
         c.png("target/detail.png");
+        let original = app.games[2].clone();
+        let game = &mut app.games[2];
+        game.name = "Astral Vale".into();
+        game.steam = Option::None;
+        game.exe = Some(r"D:\Games\Astral Vale\Astral Vale.exe".into());
+        game.art.description.clear();
+        game.record.seconds = 3300;
+        game.record.sessions = 1;
+        game.record.last = now() - 2 * 86400;
+        game.record.banner.clear();
+        game.record.icon.clear();
+        app.cfg.theme = 8;
+        let oled = Canvas::new(1835, 1190, 1.);
+        render(&mut app, &oled);
+        oled.png("target/focus-oled.png");
+        let band = Canvas::new(1440, 576, 1.);
+        band.image(r(0, 0, 1440, 576), &sky::scene(), 0);
+        band.png("target/banner.png");
+        app.games[2].record.banner = "target/banner.png".into();
+        app.games[2].art.description =
+            format!("{} {}", original.art.description, original.art.description);
+        render(&mut app, &c);
+        c.png("target/focus-banner.png");
+        app.cfg.theme = 6;
+        app.games[2].name =
+            "Astral Vale and the Nine Realms of the Underworld: Definitive Edition".into();
+        app.games[2].exe = Some(r"D:\Games\Astral Vale and the Nine Realms of the Underworld\Windows\Win64\Astral Vale.exe".into());
+        let small = Canvas::new(1150, 738, 1.25);
+        render(&mut app, &small);
+        small.png("target/focus-small.png");
+        app.games[2] = original;
+        app.cfg.theme = 0;
         app.go_back();
+        app.order.truncate(3);
+        render(&mut app, &c);
+        c.png("target/centered.png");
+        app.reorder();
         app.cfg.list = true;
         for slot in [Slot::Capsule, Slot::Banner, Slot::Icon] {
             app.games[2].record.set_image(slot, Default::default());

@@ -162,11 +162,13 @@ fn self_contained_desktop() {
                 info.WorkingSetSize as f64 / 1048576.
             );
         }
-        let edit = |row: f32, value: &str| {
-            PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
+        let cx = rect.right as f32 / scale / 2.;
+        let cy = rect.bottom as f32 / scale / 2.;
+        let edit = |x: f32, row: f32, value: &str| {
+            PostMessageW(window, WM_RBUTTONUP, 0, pos(x, 205.));
             wait(250);
             let top = 205.0_f32.min(rect.bottom as f32 / scale - 417.);
-            click(155., top + row);
+            click(x + 91., top + row);
             wait(250);
             let class: Vec<_> = "EDIT".encode_utf16().chain([0]).collect();
             let input = FindWindowExW(window, null_mut(), class.as_ptr(), null_mut());
@@ -180,20 +182,18 @@ fn self_contained_desktop() {
             PostMessageW(input, WM_KEYDOWN, 13, 0);
             wait(200);
         };
-        edit(112., "New title");
-        edit(148., "1:05");
+        edit(cx, 112., "New title");
+        edit(cx, 148., "1:05");
         let icon = dir.join("Art fixture.ico");
         fs::write(
             &icon,
             include_bytes!(concat!(env!("OUT_DIR"), "/orbit.ico")),
         )
         .unwrap();
-        let cx = rect.right as f32 / scale / 2.;
-        let cy = rect.bottom as f32 / scale / 2.;
         // Open artwork from the grid menu, then choose an icon.
-        PostMessageW(window, WM_RBUTTONUP, 0, pos(64., 205.));
+        PostMessageW(window, WM_RBUTTONUP, 0, pos(cx, 205.));
         wait(250);
-        click(155., 205.0_f32.min(2. * cy - 417.) + 229.);
+        click(cx + 91., 205.0_f32.min(2. * cy - 417.) + 229.);
         wait(250);
         click(cx + 270., cy + 172.);
         if !choose_fixture(window, pid, &icon) {
@@ -204,14 +204,12 @@ fn self_contained_desktop() {
         wait(400);
         click(cx + 315., cy - 213.);
         wait(250);
-        // Open the focused game's ellipsis menu and choose Custom artwork.
-        click(64., 205.);
+        // The detail page also accepts right-clicks on the artwork side.
+        click(cx, 205.);
+        wait(450);
+        PostMessageW(window, WM_RBUTTONUP, 0, pos(2. * cx - 100., 205.));
         wait(250);
-        let height = 2. * cy - 78.;
-        let action_y = 100. + (height * 0.52).min(height - 275.);
-        click(2. * cx - 57., action_y + 24.);
-        wait(250);
-        click(2. * cx - 220., (action_y + 51.).min(2. * cy - 417.) + 229.);
+        click(2. * cx - 200., 205.0_f32.min(2. * cy - 417.) + 229.);
         wait(250);
         click(cx - 275., cy + 212.);
         if !choose_fixture(window, pid, &icon) {
@@ -244,7 +242,7 @@ fn self_contained_desktop() {
         wait(240);
         click(w - 160., 39.);
         wait(420);
-        edit(184., "8");
+        edit(64., 184., "8");
         PostMessageW(window, WM_KEYDOWN, 13, 0);
         wait(3650);
         PostMessageW(window, WM_CLOSE, 0, 0);

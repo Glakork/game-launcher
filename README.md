@@ -42,8 +42,9 @@ Choosing even one custom image pauses all online artwork searches and missing-ar
 
 ## Using the library
 
-- **Grid** lifts and tilts each cover toward the pointer. Drag the slider above the grid to resize covers from 60% to 160%. Click the percentage to return to 100%. Click the play button to launch directly, or the cover to see details.
-- **List** animates the selection between titles. The right panel shows a banner, playtime, last played and sessions, plus a description when available.
+- **Grid** centers every row at the top of the library, including short rows and search results. Covers lift and tilt toward the pointer. Drag the slider above the grid to resize covers from 60% to 160%. Click the percentage to return to 100%. Click the play button to launch directly, or the cover to see details.
+- **List** animates the selection between titles and opens game details in the right panel.
+- **Game details** keep Play and the **…** menu together. Wide banners fade behind the title. Portrait covers appear in full beside it when there’s no wide banner. Playtime, last played and sessions move below the artwork in smaller windows. **Open folder** takes you to the selected executable’s folder or the Steam installation directory.
 - Click the current **sort order** in Grid or List and choose Name (A–Z), Last played, Playtime or Sessions. The menu marks your current selection.
 - **Ctrl+K** focuses search. **F5** rescans. Arrow keys select a title and **Enter** launches it.
 - Use the **mouse Back button**, **Alt+Left**, browser Back key or **Esc** to dismiss the topmost menu, exit Settings, or return to the grid with your search intact. Back again clears the search.

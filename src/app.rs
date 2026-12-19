@@ -456,7 +456,20 @@ impl App {
             .iter()
             .position(|&idx| idx == self.selected)
             .unwrap_or(0);
-        let next = (pos as i32 + step).clamp(0, self.order.len() as i32 - 1);
+        // Move to the closest column in each centered row, including a short last row.
+        let next =
+            if !self.cfg.list && !self.grid_focus && step.unsigned_abs() as usize == self.cols {
+                let n = self.order.len();
+                let start = pos / self.cols * self.cols;
+                let Some(row) = start.checked_add_signed(step as isize).filter(|&i| i < n) else {
+                    return;
+                };
+                let from = self.cols.min(n - start) as i32;
+                let to = self.cols.min(n - row) as i32;
+                row as i32 + ((pos - start) as i32 + (to - from) / 2).clamp(0, to - 1)
+            } else {
+                (pos as i32 + step).clamp(0, self.order.len() as i32 - 1)
+            };
         self.focus(self.order[next as usize], true);
     }
     pub fn hit(&self, p: (i32, i32)) -> Action {
@@ -925,7 +938,7 @@ impl App {
                     .hits
                     .iter()
                     .find(|(_, a)| *a == Options)
-                    .map(|(b, _)| (b.x + b.w - 276, b.y + b.h + 3))
+                    .map(|(b, _)| (b.x + b.w + 10, b.y))
                     .or_else(|| {
                         self.targets
                             .iter()
@@ -1085,7 +1098,8 @@ impl App {
             ClearImage(_) | Exe | Reset => self.edit(self.selected, a),
             Explore => {
                 if let Some(g) = self.games.get(self.selected) {
-                    platform::open(&g.dir.to_string_lossy());
+                    let dir = g.target().and_then(|p| p.parent()).unwrap_or(&g.dir);
+                    platform::open(&dir.to_string_lossy());
                 }
             }
             _ => {}

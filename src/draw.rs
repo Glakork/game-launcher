@@ -72,6 +72,9 @@ impl Drop for Image {
     }
 }
 impl Image {
+    pub fn aspect(&self) -> f32 {
+        self.1 as f32 / self.2 as f32
+    }
     fn blank(w: i32, h: i32) -> Self {
         unsafe {
             let mut p = null_mut();
@@ -147,10 +150,24 @@ impl Cache {
         self.entries.clear();
         self.scene = None
     }
-    pub fn get(&mut self, path: Option<&Path>, limit: i32) -> Option<&Image> {
-        let key = (path?.to_owned(), limit);
-        self.clock += 1;
-        if self.entries.len() >= 80 && !self.entries.contains_key(&key) {
+    // A tiny downsample gives a soft backdrop at desktop size. Keep one
+    // temporary preview per cached image and avoid decoding the file again.
+    pub fn ambient(&mut self, path: &Path, limit: i32) -> Option<&Image> {
+        let key = (path.to_path_buf(), 16);
+        if !self.entries.contains_key(&key) {
+            let src = self.get(Some(path), limit)?;
+            let s = 16. / src.1.max(src.2) as f32;
+            let tiny = src.copy(
+                (src.1 as f32 * s).round().max(1.) as i32,
+                (src.2 as f32 * s).round().max(1.) as i32,
+            );
+            self.make_room();
+            self.entries.insert(key.clone(), (self.clock, Some(tiny)));
+        }
+        self.entries.get(&key)?.1.as_ref()
+    }
+    fn make_room(&mut self) {
+        if self.entries.len() >= 80 {
             if let Some(k) = self
                 .entries
                 .iter()
@@ -160,14 +177,22 @@ impl Cache {
                 self.entries.remove(&k);
             }
         }
-        // Large hero images use their own much smaller budget.
-        if limit > 500 && !self.entries.contains_key(&key) {
-            self.entries.retain(|(_, n), _| *n <= 500)
+    }
+    pub fn get(&mut self, path: Option<&Path>, limit: i32) -> Option<&Image> {
+        let key = (path?.to_owned(), limit);
+        self.clock += 1;
+        if !self.entries.contains_key(&key) {
+            // Keep one decoded hero. A broken banner must not evict the cover
+            // we fall back to, or the next paint would reload both from disk.
+            let image = Image::load(&key.0, limit);
+            if limit > 500 && image.is_some() {
+                self.entries
+                    .retain(|(_, n), (_, img)| *n <= 500 || img.is_none());
+            }
+            self.make_room();
+            self.entries.insert(key.clone(), (self.clock, image));
         }
-        let item = self
-            .entries
-            .entry(key)
-            .or_insert_with_key(|(path, _)| (0, Image::load(path, limit)));
+        let item = self.entries.get_mut(&key)?;
         item.0 = self.clock;
         item.1.as_ref()
     }
@@ -345,6 +370,25 @@ impl Canvas {
             GdipDeletePen(pen);
         }
     }
+    pub fn triangle(&self, b: R, color: Color) {
+        unsafe {
+            let mut brush = null_mut();
+            GdipCreateSolidFill(color, &mut brush);
+            let points = [
+                Point { X: b.x, Y: b.y },
+                Point {
+                    X: b.x + b.w,
+                    Y: b.center().1,
+                },
+                Point {
+                    X: b.x,
+                    Y: b.y + b.h,
+                },
+            ];
+            GdipFillPolygonI(self.g, brush.cast(), points.as_ptr(), 3, FillModeWinding);
+            GdipDeleteBrush(brush.cast());
+        }
+    }
     pub fn ring(&self, orb: R, angle: f32, front: bool, color: Color, size: f32) {
         let (x, y) = orb.center();
         let rx = orb.w as f32 * 0.74;
@@ -371,6 +415,16 @@ impl Canvas {
         }
     }
     pub fn grad(&self, b: R, rad: i32, from: Color, to: Color, horizontal: bool) {
+        self.gradient(b, rad, [from, to], [0., 1.], horizontal)
+    }
+    pub fn gradient<const N: usize>(
+        &self,
+        b: R,
+        rad: i32,
+        colors: [Color; N],
+        stops: [f32; N],
+        horizontal: bool,
+    ) {
         let mut br = null_mut();
         let p = PointF {
             X: b.x as f32,
@@ -388,7 +442,17 @@ impl Canvas {
             }
         };
         unsafe {
-            GdipCreateLineBrush(&p, &q, from, to, WrapModeTileFlipXY, &mut br);
+            GdipCreateLineBrush(
+                &p,
+                &q,
+                colors[0],
+                colors[N - 1],
+                WrapModeTileFlipXY,
+                &mut br,
+            );
+            if N > 2 {
+                GdipSetLinePresetBlend(br, colors.as_ptr(), stops.as_ptr(), N as i32);
+            }
             GdipFillPath(self.g, br.cast(), Shape::new(b, rad).0);
             GdipDeleteBrush(br.cast());
         }
@@ -459,26 +523,13 @@ impl Canvas {
     pub fn body(&self, b: R, s: &str, size: i32, c: Color) {
         self.text(b, s, size, c, 0, 2)
     }
-    fn text(&self, b: R, s: &str, size: i32, c: Color, style: i32, align: i32) {
-        if s.is_empty() || b.w <= 0 || b.h <= 0 {
-            return;
-        }
+    pub fn path(&self, b: R, s: &str, size: i32, c: Color) {
+        self.text(b, s, size, c, 0, 3)
+    }
+    fn font(&self, size: i32, style: i32) -> Gdi::HFONT {
         let px = |n: i32| (n as f32 * self.scale).round() as i32;
-        let mut rect = RECT {
-            left: px(b.x),
-            top: px(b.y),
-            right: px(b.x + b.w),
-            bottom: px(b.y + b.h),
-        };
-        let flags = Gdi::DT_NOPREFIX
-            | Gdi::DT_END_ELLIPSIS
-            | match align {
-                2 => Gdi::DT_WORDBREAK | Gdi::DT_EDITCONTROL,
-                1 => Gdi::DT_CENTER | Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
-                _ => Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
-            };
         unsafe {
-            let font = *self
+            *self
                 .fonts
                 .borrow_mut()
                 .entry((size, style))
@@ -509,7 +560,54 @@ impl Canvas {
                         0,
                         wide(face).as_ptr(),
                     )
-                });
+                })
+        }
+    }
+    // Measure the same native font with the same wrap settings used to paint it.
+    pub fn measure(&self, s: &str, size: i32, bold: bool, width: i32) -> (i32, i32) {
+        if s.is_empty() {
+            return (0, 0);
+        }
+        let mut rect = RECT {
+            right: (width as f32 * self.scale).round() as i32,
+            ..Default::default()
+        };
+        let flags = Gdi::DT_CALCRECT | Gdi::DT_NOPREFIX | Gdi::DT_WORDBREAK | Gdi::DT_EDITCONTROL;
+        unsafe {
+            let old = Gdi::SelectObject(self.dc, self.font(size, bold as i32));
+            Gdi::DrawTextW(self.dc, wide(s).as_ptr(), -1, &mut rect, flags);
+            Gdi::SelectObject(self.dc, old);
+        }
+        let logical = |v: i32| (v as f32 / self.scale).ceil() as i32;
+        (logical(rect.right), logical(rect.bottom))
+    }
+    pub fn heading(&self, b: R, s: &str, size: i32, c: Color) {
+        self.text(b, s, size, c, 1, 2)
+    }
+    fn text(&self, b: R, s: &str, size: i32, c: Color, style: i32, align: i32) {
+        if s.is_empty() || b.w <= 0 || b.h <= 0 {
+            return;
+        }
+        let px = |n: i32| (n as f32 * self.scale).round() as i32;
+        let mut rect = RECT {
+            left: px(b.x),
+            top: px(b.y),
+            right: px(b.x + b.w),
+            bottom: px(b.y + b.h),
+        };
+        let flags = Gdi::DT_NOPREFIX
+            | if align == 3 {
+                Gdi::DT_PATH_ELLIPSIS
+            } else {
+                Gdi::DT_END_ELLIPSIS
+            }
+            | match align {
+                2 => Gdi::DT_WORDBREAK | Gdi::DT_EDITCONTROL,
+                1 => Gdi::DT_CENTER | Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
+                _ => Gdi::DT_VCENTER | Gdi::DT_SINGLELINE,
+            };
+        unsafe {
+            let font = self.font(size, style);
             let mut clip = RectF::default();
             GdipGetVisibleClipBounds(self.g, &mut clip);
             let mut dc = null_mut();

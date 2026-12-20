@@ -195,9 +195,14 @@ impl Ui<'_> {
             let action = ChooseImage(slot);
             let active = self.hover == action;
             let manual = !g.record.image(slot).as_os_str().is_empty();
-            let img = app
-                .cache
-                .get(g.image(slot), if slot == Slot::Banner { 1440 } else { 432 });
+            let img = app.cache.get(
+                g.image(slot),
+                if slot == Slot::Banner {
+                    super::focus::HERO_LIMIT
+                } else {
+                    432
+                },
+            );
             c.fill(preview, 11, mix(t.bg, t.accent, 0.07));
             if let Some(img) = img {
                 c.image(preview, img, 11)

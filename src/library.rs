@@ -123,7 +123,8 @@ impl Config {
         use std::io::Write;
         fs::create_dir_all(path.parent().unwrap())?;
         let tmp = path.with_extension("tmp");
-        let mut f = fs::File::create(&tmp)?;
+        // Batch the many small writes produced by formatting each TSV row.
+        let mut f = io::BufWriter::with_capacity(64 * 1024, fs::File::create(&tmp)?);
         writeln!(
             f,
             "prefs\t{}\t{}\t{}\t{}",
@@ -166,7 +167,8 @@ impl Config {
                 r.icon.display()
             )?;
         }
-        f.sync_all()?;
+        f.flush()?;
+        f.get_ref().sync_all()?;
         drop(f);
         fs::rename(tmp, path)
     }
@@ -263,13 +265,15 @@ fn file_name(p: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn entries(p: &Path) -> impl Iterator<Item = PathBuf> {
-    fs::read_dir(p)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| !t.is_symlink()))
-        .map(|e| e.path())
+// On Windows DirEntry already has the attributes and size returned by the
+// directory enumeration. Don't open every asset just to see if it's a folder.
+fn entries(dir: fs::ReadDir) -> impl Iterator<Item = (fs::DirEntry, fs::Metadata)> {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    dir.flatten().filter_map(|entry| {
+        let meta = entry.metadata().ok()?;
+        (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0).then_some((entry, meta))
+    })
 }
 
 fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
@@ -283,7 +287,7 @@ fn field<'a>(text: &'a str, name: &str) -> Option<&'a str> {
     })
 }
 
-fn manifests(folder: &Path) -> HashMap<String, (u32, String)> {
+fn manifests(folder: &Path, active: &impl Fn() -> bool) -> HashMap<String, (u32, String)> {
     let mut apps = HashMap::new();
     let Some(parent) = folder.parent() else {
         return apps;
@@ -291,7 +295,17 @@ fn manifests(folder: &Path) -> HashMap<String, (u32, String)> {
     if !file_name(folder).eq_ignore_ascii_case("common") {
         return apps;
     }
-    for p in entries(parent) {
+    let Ok(dir) = fs::read_dir(parent) else {
+        return apps;
+    };
+    for (entry, meta) in entries(dir) {
+        if !active() {
+            break;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let p = entry.path();
         if !file_name(&p).starts_with("appmanifest_") || !p.extension().is_some_and(|e| e == "acf")
         {
             continue;
@@ -364,33 +378,41 @@ fn is_tool(s: &str) -> bool {
         .any(|x| s.contains(x))
 }
 
-fn executable(p: &Path) -> bool {
+fn exe_ext(p: &Path) -> bool {
     p.extension().is_some_and(|x| x.eq_ignore_ascii_case("exe"))
-        && !is_tool(&file_name(p).to_lowercase())
 }
 
 // Prefer a matching title or a shipping build over a generic launcher. Bound
 // the walk and skip resource trees, junctions and symlinks.
-fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
+fn find_exe(dir: &Path, name: &str, active: &impl Fn() -> bool) -> Option<PathBuf> {
     let mut stack = vec![(dir.to_owned(), 0)];
     let mut best = None;
     let mut score = i64::MIN;
     let title = normalize(name);
     let mut budget = 12000;
     while let Some((path, depth)) = stack.pop() {
-        for p in entries(&path) {
-            if budget == 0 {
+        if !active() {
+            return None;
+        }
+        let Ok(dir) = fs::read_dir(&path) else {
+            continue;
+        };
+        for (entry, meta) in entries(dir) {
+            if budget == 0 || !active() {
                 return best;
             }
             budget -= 1;
-            let lower = file_name(&p).to_lowercase();
+            let file = entry.file_name();
+            if !meta.is_dir() && !exe_ext(Path::new(&file)) {
+                continue;
+            }
+            let lower = file.to_string_lossy().to_lowercase();
             if is_tool(&lower) || lower.starts_with('.') {
                 continue;
             }
-            if executable(&p) {
+            if meta.is_file() {
                 let stem = normalize(&lower[..lower.len() - 4]);
-                let len = p.metadata().map(|m| m.len()).unwrap_or(0);
+                let len = meta.len();
                 let mut value = (len.max(1).ilog2() as i64) * 2 - depth * 3;
                 if stem == title {
                     value += 90
@@ -405,7 +427,7 @@ fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
                     value -= 40
                 }
                 if value > score {
-                    best = Some(p);
+                    best = Some(entry.path());
                     score = value
                 }
             } else if depth < 5
@@ -423,21 +445,29 @@ fn find_exe(dir: &Path, name: &str) -> Option<PathBuf> {
                         | "node_modules"
                 )
                 && !lower.ends_with("_data")
-                && fs::symlink_metadata(&p)
-                    .is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0)
+                && meta.is_dir()
             {
-                stack.push((p, depth + 1));
+                stack.push((entry.path(), depth + 1));
             }
         }
     }
     best
 }
 
+#[cfg(test)]
 pub fn scan(cfg: &Config) -> (Vec<Game>, usize) {
+    scan_while(cfg, || true).unwrap()
+}
+
+pub fn scan_while(cfg: &Config, active: impl Fn() -> bool) -> Option<(Vec<Game>, usize)> {
+    let mut roots = HashSet::new();
     let mut games = Vec::new();
     let mut seen = HashSet::new();
     let mut unavailable = 0;
     for raw in &cfg.folders {
+        if !active() {
+            return None;
+        }
         let root = [raw.join("steamapps/common"), raw.join("common")]
             .into_iter()
             .find(|p| {
@@ -446,32 +476,42 @@ pub fn scan(cfg: &Config) -> (Vec<Game>, usize) {
                         .is_some_and(|q| file_name(q).eq_ignore_ascii_case("steamapps"))
             })
             .unwrap_or_else(|| raw.clone());
-        if fs::read_dir(&root).is_err() {
-            unavailable += 1;
+        if !roots.insert(PathBuf::from(root.to_string_lossy().to_lowercase())) {
             continue;
         }
-        let mut apps = manifests(&root);
-        for p in entries(&root) {
+        let Ok(dir) = fs::read_dir(&root) else {
+            unavailable += 1;
+            continue;
+        };
+        let mut apps = manifests(&root, &active);
+        for (entry, meta) in entries(dir) {
+            if !active() {
+                return None;
+            }
+            let p = entry.path();
+            if !meta.is_dir() && !exe_ext(&p) {
+                continue;
+            }
             let name = file_name(&p);
             let lower = name.to_lowercase();
             if name.starts_with('.') || lower == "$recycle.bin" || is_tool(&lower) {
                 continue;
             }
             let mut g = Game::default();
-            if p.is_dir() {
+            if meta.is_dir() {
                 g.dir = p.clone();
                 if let Some((id, title)) = apps.remove(&lower) {
                     g.steam = Some(id);
                     g.key = format!("steam:{id}");
                     g.name = title;
                 } else {
-                    g.exe = find_exe(&p, &name);
+                    g.exe = find_exe(&p, &name, &active);
                     if g.exe.is_none() {
                         continue;
                     }
                     g.name = name.replace('_', " ");
                 }
-            } else if executable(&p) {
+            } else if meta.is_file() {
                 g.name = p
                     .file_stem()
                     .unwrap_or_default()
@@ -492,8 +532,11 @@ pub fn scan(cfg: &Config) -> (Vec<Game>, usize) {
             games.push(g);
         }
     }
+    if !active() {
+        return None;
+    }
     games.sort_by_cached_key(|g| g.name.to_lowercase());
-    (games, unavailable)
+    Some((games, unavailable))
 }
 
 #[cfg(test)]
@@ -545,6 +588,12 @@ mod tests {
         cfg.save(&f).unwrap();
         cfg.save(&f).unwrap();
         assert_eq!(cfg, Config::load(&f).unwrap());
+        let checks = std::cell::Cell::new(0);
+        assert!(scan_while(&cfg, || {
+            checks.set(checks.get() + 1);
+            checks.get() < 5
+        })
+        .is_none());
         let (games, missing) = scan(&cfg);
         assert_eq!((games.len(), missing), (3, 0));
         assert_eq!(games[0].steam, Some(42));

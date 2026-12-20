@@ -223,6 +223,16 @@ pub fn animate_covers(app: &mut App, c: &Canvas) -> bool {
     true
 }
 
+// One extra row on each edge covers clipped labels and lifted cards.
+fn visible_range(app: &App) -> std::ops::Range<usize> {
+    let row = app.row.max(1) as usize;
+    let top = app.scroll.max(0) as usize;
+    let bottom = top + app.viewport.max(0) as usize;
+    let first = (top / row).saturating_sub(1) * app.cols;
+    let end = (bottom / row + 2) * app.cols;
+    first..end.min(app.order.len())
+}
+
 struct Ui<'a> {
     c: &'a Canvas,
     t: Theme,
@@ -841,7 +851,7 @@ impl Ui<'_> {
         if app.cfg.list {
             self.list_rows(app, pane, top, y, true);
         } else {
-            for j in 0..app.order.len() {
+            for j in visible_range(app) {
                 let i = app.order[j];
                 let start = j / app.cols * app.cols;
                 let count = (app.order.len() - start).min(app.cols) as i32;
@@ -887,10 +897,11 @@ impl Ui<'_> {
         }
         c.restore(state);
         if app.max_scroll > 0 {
-            let height = app.viewport;
-            let size = (height * height / (height + app.max_scroll)).max(28);
-            let start = top + (height - size) * app.scroll / app.max_scroll;
-            c.fill(r(pane - 6, start, 4, size), 2, alpha(t.soft, 105));
+            let height = i64::from(app.viewport);
+            let max = i64::from(app.max_scroll);
+            let size = (height * height / (height + max)).max(28);
+            let start = top + ((height - size) * i64::from(app.scroll) / max) as i32;
+            c.fill(r(pane - 6, start, 4, size as i32), 2, alpha(t.soft, 105));
         }
         if app.cfg.list {
             self.detail(app, r(pane + 1, 78, w - pane - 1, h - 78), false)
@@ -914,7 +925,8 @@ impl Ui<'_> {
             true,
         );
         c.fill(r(b.x, b.y + 10, 4, 32), 2, t.hot);
-        for (j, &i) in app.order.iter().enumerate() {
+        for j in visible_range(app) {
+            let i = app.order[j];
             let g = &app.games[i];
             let b = r(12, y + j as i32 * app.row, pane - 24, 52);
             if b.y + 52 < top || b.y >= h {
@@ -969,7 +981,12 @@ impl Ui<'_> {
                 c.fill(card.grow(k), 14 + k, alpha(t.accent, (amt * 11.) as u32))
             }
         }
-        if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), 432) {
+        let limit = if g.cover().is_some() {
+            c.grid_image_limit(b.h)
+        } else {
+            432
+        };
+        if let Some(img) = app.cache.get(g.cover().or(g.image(Slot::Banner)), limit) {
             c.image(card, img, 13)
         } else {
             self.placeholder(card, g, &mut app.cache, app.cfg.plain_covers);
@@ -1110,6 +1127,49 @@ mod tests {
             .collect();
         app.reorder();
         app
+    }
+
+    #[test]
+    fn large_libraries_only_visit_visible_rows() {
+        let _engine = Engine::start();
+        let mut app = sample_library(50_000);
+        let c = Canvas::new(1370, 1050, 1.);
+        for list in [false, true] {
+            app.cfg.list = list;
+            app.scroll = 0;
+            render(&mut app, &c);
+            assert_eq!(app.targets.first().unwrap().1, app.order[0]);
+            for scroll in [app.max_scroll / 2 + 17, app.max_scroll] {
+                app.scroll = scroll;
+                render(&mut app, &c);
+                let range = visible_range(&app);
+                assert!(range.len() < 100);
+                // List also registers its fixed detail pane as a context target.
+                let mut rows = app
+                    .hits
+                    .iter()
+                    .filter_map(|(b, action)| {
+                        if let Select(i) = action {
+                            Some((b, i))
+                        } else {
+                            Option::None
+                        }
+                    })
+                    .peekable();
+                assert!(rows.peek().is_some());
+                let mut last = Option::None;
+                for (b, i) in rows {
+                    assert!(app.order[range.clone()].contains(i));
+                    last = Some(*i);
+                    if b.h > 2 && b.y < c.h - 2 {
+                        assert_eq!(app.hit((b.x + 3, b.y + 1)), Select(*i));
+                    }
+                }
+                if scroll == app.max_scroll {
+                    assert_eq!(last.as_ref(), app.order.last());
+                }
+            }
+        }
     }
 
     #[test]

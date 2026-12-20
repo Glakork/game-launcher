@@ -2,6 +2,7 @@
 use crate::library::{home, normalize, Art, Game};
 use crate::wide;
 use std::{
+    cell::OnceCell,
     ffi::c_void,
     fs,
     hash::{DefaultHasher, Hash, Hasher},
@@ -27,95 +28,6 @@ impl Http {
             Some(Self(p))
         }
     }
-}
-fn get(url: &str) -> Option<Vec<u8>> {
-    let (host, route) = url.strip_prefix("https://")?.split_once('/')?;
-    if !(host == "lutris.net"
-        || host.ends_with(".lutris.net")
-        || host == "store.steampowered.com"
-        || host.ends_with(".steamstatic.com"))
-    {
-        return None;
-    }
-    unsafe {
-        let session = Http::new(WinHttpOpen(
-            wide(concat!(
-                "OrbitLauncher/",
-                env!("CARGO_PKG_VERSION"),
-                " (+https://github.com/Glakork/game-launcher)"
-            ))
-            .as_ptr(),
-            WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
-            null(),
-            null(),
-            0,
-        ))?;
-        WinHttpSetTimeouts(session.0, 3000, 4000, 4000, 12000);
-        let server = Http::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
-        let request = Http::new(WinHttpOpenRequest(
-            server.0,
-            null(),
-            wide(&format!("/{route}")).as_ptr(),
-            null(),
-            null(),
-            null(),
-            WINHTTP_FLAG_SECURE,
-        ))?;
-        #[cfg(test)]
-        println!("Request {host}/{}", route.split('?').next().unwrap_or(""));
-        if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
-            || WinHttpReceiveResponse(request.0, null_mut()) == 0
-        {
-            #[cfg(test)]
-            println!(
-                "Request failed for {host}: {}",
-                std::io::Error::last_os_error()
-            );
-            return None;
-        }
-        let mut status = 0u32;
-        if WinHttpQueryHeaders(
-            request.0,
-            WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
-            null(),
-            (&mut status as *mut u32).cast(),
-            &mut 4,
-            null_mut(),
-        ) == 0
-            || status != 200
-        {
-            #[cfg(test)]
-            println!("Response {host} status {status}");
-            return None;
-        }
-        let mut bytes = Vec::new();
-        let mut chunk = [0u8; 16384];
-        loop {
-            let mut n = 0;
-            if WinHttpReadData(
-                request.0,
-                chunk.as_mut_ptr().cast(),
-                chunk.len() as u32,
-                &mut n,
-            ) == 0
-            {
-                return None;
-            }
-            if n == 0 {
-                break;
-            }
-            if bytes.len() + n as usize > 8 * 1024 * 1024 {
-                return None;
-            }
-            bytes.extend_from_slice(&chunk[..n as usize]);
-        }
-        Some(bytes)
-    }
-}
-
-fn json(url: &str) -> Option<JsonObject> {
-    let data = get(url)?;
-    JsonObject::Parse(&std::str::from_utf8(&data).ok()?.into()).ok()
 }
 
 fn string(obj: &JsonObject, field: &str) -> String {
@@ -192,15 +104,6 @@ fn matched_id(data: &JsonObject, title: &str) -> Option<u32> {
     }
     None
 }
-fn steam_search(title: &str) -> Option<u32> {
-    matched_id(
-        &json(&format!(
-            "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
-            encoded(title)
-        ))?,
-        title,
-    )
-}
 
 fn lutris_match(data: &JsonObject, title: &str) -> Option<JsonObject> {
     let hits = data.GetNamedArray(&"results".into()).ok()?;
@@ -254,21 +157,6 @@ fn slug(title: &str) -> String {
     }
 }
 
-fn lutris(title: &str, key: &str, active: &impl Fn() -> bool) -> Option<JsonObject> {
-    if !key.is_empty() && active() {
-        if let Some(hit) = json(&format!("https://lutris.net/api/games?games={key}"))
-            .and_then(|data| lutris_match(&data, title))
-        {
-            return Some(hit);
-        }
-    }
-    if !active() {
-        return None;
-    }
-    let url = format!("https://lutris.net/api/games?search={}", encoded(title));
-    lutris_match(&json(&url)?, title)
-}
-
 fn media_url(value: &str) -> String {
     if value.starts_with("//") {
         format!("https:{value}")
@@ -281,17 +169,6 @@ fn media_url(value: &str) -> String {
     }
 }
 
-fn fetch_image(path: &Path, url: &str) -> bool {
-    let Some(bytes) = get(url) else { return false };
-    if !bytes.starts_with(&[0xff, 0xd8, 0xff]) && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return false;
-    }
-    let tmp = path.with_extension("part");
-    fs::write(&tmp, bytes)
-        .and_then(|_| fs::rename(tmp, path))
-        .is_ok()
-}
-
 // Only Orbit downloads and deliberately chosen custom covers can be displayed.
 // Keep separate caches so switching to Lutris never reuses Steam images.
 pub fn cache_dir(g: &Game, source: usize) -> PathBuf {
@@ -301,6 +178,9 @@ pub fn cache_dir(g: &Game, source: usize) -> PathBuf {
 }
 
 pub fn cached(dir: &Path) -> Art {
+    if !dir.is_dir() {
+        return Art::default();
+    }
     let picture = |name: &str| {
         let file = dir.join(name);
         file.is_file().then_some(file)
@@ -316,6 +196,9 @@ pub fn needs_lookup(dir: &Path, art: &Art) -> bool {
     if art.cover.is_some() && art.hero.is_some() {
         return false;
     }
+    if art.cover.is_none() && art.hero.is_none() && art.icon.is_none() {
+        return true;
+    }
     // Avoid repeated searches for incomplete records while allowing a later retry.
     !dir.join("partial")
         .metadata()
@@ -325,112 +208,256 @@ pub fn needs_lookup(dir: &Path, art: &Art) -> bool {
         .is_some_and(|age| age.as_secs() < 86400)
 }
 
-fn add_image(slot: &mut Option<PathBuf>, file: PathBuf, url: &str) {
-    if slot.is_none() && !url.is_empty() && fetch_image(&file, &media_url(url)) {
-        *slot = Some(file)
-    }
+// One lazy WinHTTP session per batch. Connections and requests remain
+// scoped to each fetch, and the session closes when the batch exits.
+#[derive(Default)]
+pub struct Client {
+    session: OnceCell<Http>,
 }
 
-pub fn enrich(g: &Game, source: usize, dir: &Path, active: impl Fn() -> bool) -> Art {
-    let mut art = g.art.clone();
-    let name = title(g);
-    if source == 2
-        || g.record.custom_art()
-        || name.is_empty()
-        || !active()
-        || fs::create_dir_all(dir).is_err()
-    {
-        return art;
-    }
-    let cover = dir.join("cover.jpg");
-    let hero = dir.join("hero.jpg");
-    let icon = dir.join("icon.png");
-    // Lutris has independent, cross-store entries and dedicated icons. Standalone
-    // games never require an app ID, Steam account, or installed store client.
-    let mut key = slug(&name);
-    let mut matched = false;
-    if !key.is_empty() && active() {
-        add_image(
-            &mut art.cover,
-            cover.clone(),
-            &format!("https://lutris.net/games/cover/{key}.jpg"),
-        );
-        matched = art.cover.is_some();
-    }
-    if !matched && active() {
-        if let Some(game) = lutris(&name, &key, &active) {
-            key = string(&game, "slug");
-            matched = !key.is_empty()
-                && key
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-            if active() {
-                add_image(&mut art.cover, cover.clone(), &string(&game, "coverart"))
+impl Client {
+    fn get(&self, url: &str) -> Option<Vec<u8>> {
+        let (host, route) = url.strip_prefix("https://")?.split_once('/')?;
+        if !(host == "lutris.net"
+            || host.ends_with(".lutris.net")
+            || host == "store.steampowered.com"
+            || host.ends_with(".steamstatic.com"))
+        {
+            return None;
+        }
+        unsafe {
+            if self.session.get().is_none() {
+                let session = Http::new(WinHttpOpen(
+                    wide(concat!(
+                        "OrbitLauncher/",
+                        env!("CARGO_PKG_VERSION"),
+                        " (+https://github.com/Glakork/game-launcher)"
+                    ))
+                    .as_ptr(),
+                    WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
+                    null(),
+                    null(),
+                    0,
+                ))?;
+                if WinHttpSetTimeouts(session.0, 3000, 4000, 4000, 12000) == 0 {
+                    return None;
+                }
+                let _ = self.session.set(session);
             }
+            let session = self.session.get()?;
+            let server = Http::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
+            let request = Http::new(WinHttpOpenRequest(
+                server.0,
+                null(),
+                wide(&format!("/{route}")).as_ptr(),
+                null(),
+                null(),
+                null(),
+                WINHTTP_FLAG_SECURE,
+            ))?;
+            #[cfg(test)]
+            println!("Request {host}/{}", route.split('?').next().unwrap_or(""));
+            if WinHttpSendRequest(request.0, null(), 0, null(), 0, 0, 0) == 0
+                || WinHttpReceiveResponse(request.0, null_mut()) == 0
+            {
+                #[cfg(test)]
+                println!(
+                    "Request failed for {host}: {}",
+                    std::io::Error::last_os_error()
+                );
+                return None;
+            }
+            let mut status = 0u32;
+            if WinHttpQueryHeaders(
+                request.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status as *mut u32).cast(),
+                &mut 4,
+                null_mut(),
+            ) == 0
+                || status != 200
+            {
+                #[cfg(test)]
+                println!("Response {host} status {status}");
+                return None;
+            }
+            let mut bytes = Vec::new();
+            let mut chunk = [0u8; 16384];
+            loop {
+                let mut n = 0;
+                if WinHttpReadData(
+                    request.0,
+                    chunk.as_mut_ptr().cast(),
+                    chunk.len() as u32,
+                    &mut n,
+                ) == 0
+                {
+                    return None;
+                }
+                if n == 0 {
+                    break;
+                }
+                if bytes.len() + n as usize > 8 * 1024 * 1024 {
+                    return None;
+                }
+                bytes.extend_from_slice(&chunk[..n as usize]);
+            }
+            Some(bytes)
         }
     }
-    if matched && active() {
-        add_image(
-            &mut art.icon,
-            icon,
-            &format!("https://lutris.net/games/icon/{key}.png"),
-        );
+    fn json(&self, url: &str) -> Option<JsonObject> {
+        let data = self.get(url)?;
+        JsonObject::Parse(&std::str::from_utf8(&data).ok()?.into()).ok()
     }
-    if source == 0 && active() {
-        let known_id = if g.record.artwork_title.is_empty() {
-            g.steam
-        } else {
-            None
+    fn steam_search(&self, title: &str) -> Option<u32> {
+        matched_id(
+            &self.json(&format!(
+                "https://store.steampowered.com/api/storesearch/?term={}&l=english&cc=US",
+                encoded(title)
+            ))?,
+            title,
+        )
+    }
+    fn lutris(&self, title: &str, key: &str, active: &impl Fn() -> bool) -> Option<JsonObject> {
+        if !key.is_empty() && active() {
+            if let Some(hit) = self
+                .json(&format!("https://lutris.net/api/games?games={key}"))
+                .and_then(|data| lutris_match(&data, title))
+            {
+                return Some(hit);
+            }
+        }
+        if !active() {
+            return None;
+        }
+        let url = format!("https://lutris.net/api/games?search={}", encoded(title));
+        lutris_match(&self.json(&url)?, title)
+    }
+    fn fetch_image(&self, path: &Path, url: &str) -> bool {
+        let Some(bytes) = self.get(url) else {
+            return false;
         };
-        if let Some(id) = known_id.or_else(|| steam_search(&name)) {
-            let cdn =
-                format!("https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}");
-            if active() {
-                add_image(&mut art.cover, cover, &format!("{cdn}/library_600x900.jpg"))
+        if !bytes.starts_with(&[0xff, 0xd8, 0xff]) && !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            return false;
+        }
+        let tmp = path.with_extension("part");
+        fs::write(&tmp, bytes)
+            .and_then(|_| fs::rename(tmp, path))
+            .is_ok()
+    }
+    fn add_image(&self, slot: &mut Option<PathBuf>, file: PathBuf, url: &str) {
+        if slot.is_none() && !url.is_empty() && self.fetch_image(&file, &media_url(url)) {
+            *slot = Some(file)
+        }
+    }
+    pub fn enrich(&self, g: &Game, source: usize, dir: &Path, active: impl Fn() -> bool) -> Art {
+        let mut art = g.art.clone();
+        let name = title(g);
+        if source == 2
+            || g.record.custom_art()
+            || name.is_empty()
+            || !active()
+            || fs::create_dir_all(dir).is_err()
+        {
+            return art;
+        }
+        let cover = dir.join("cover.jpg");
+        let hero = dir.join("hero.jpg");
+        let icon = dir.join("icon.png");
+        // Lutris has independent, cross-store entries and dedicated icons. Standalone
+        // games never require an app ID, Steam account, or installed store client.
+        let mut key = slug(&name);
+        let mut matched = false;
+        if !key.is_empty() && active() {
+            self.add_image(
+                &mut art.cover,
+                cover.clone(),
+                &format!("https://lutris.net/games/cover/{key}.jpg"),
+            );
+            matched = art.cover.is_some();
+        }
+        if !matched && active() {
+            if let Some(game) = self.lutris(&name, &key, &active) {
+                key = string(&game, "slug");
+                matched = !key.is_empty()
+                    && key
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+                if active() {
+                    self.add_image(&mut art.cover, cover.clone(), &string(&game, "coverart"))
+                }
             }
-            if active() {
-                add_image(
-                    &mut art.hero,
-                    hero.clone(),
-                    &format!("{cdn}/library_hero.jpg"),
-                )
-            }
-            if active() && (art.description.is_empty() || art.hero.is_none()) {
-                let data = json(&format!(
-                    "https://store.steampowered.com/api/appdetails?appids={id}&l=english"
-                ))
-                .and_then(|d| {
-                    d.GetNamedObject(&id.to_string().into())
-                        .ok()?
-                        .GetNamedObject(&"data".into())
-                        .ok()
-                });
-                if let Some(game) = data {
-                    art.description = string(&game, "short_description")
-                        .replace("&amp;", "&")
-                        .replace("&quot;", "\"")
-                        .replace("&#39;", "'");
-                    if !art.description.is_empty() {
-                        let _ = fs::write(dir.join("about.txt"), &art.description);
-                    }
-                    if active() {
-                        add_image(&mut art.hero, hero.clone(), &string(&game, "header_image"))
+        }
+        if matched && active() {
+            self.add_image(
+                &mut art.icon,
+                icon,
+                &format!("https://lutris.net/games/icon/{key}.png"),
+            );
+        }
+        if source == 0 && active() {
+            let known_id = if g.record.artwork_title.is_empty() {
+                g.steam
+            } else {
+                None
+            };
+            if let Some(id) = known_id.or_else(|| self.steam_search(&name)) {
+                let cdn = format!(
+                    "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{id}"
+                );
+                if active() {
+                    self.add_image(&mut art.cover, cover, &format!("{cdn}/library_600x900.jpg"))
+                }
+                if active() {
+                    self.add_image(
+                        &mut art.hero,
+                        hero.clone(),
+                        &format!("{cdn}/library_hero.jpg"),
+                    )
+                }
+                if active() && (art.description.is_empty() || art.hero.is_none()) {
+                    let data = self
+                        .json(&format!(
+                            "https://store.steampowered.com/api/appdetails?appids={id}&l=english"
+                        ))
+                        .and_then(|d| {
+                            d.GetNamedObject(&id.to_string().into())
+                                .ok()?
+                                .GetNamedObject(&"data".into())
+                                .ok()
+                        });
+                    if let Some(game) = data {
+                        art.description = string(&game, "short_description")
+                            .replace("&amp;", "&")
+                            .replace("&quot;", "\"")
+                            .replace("&#39;", "'");
+                        if !art.description.is_empty() {
+                            let _ = fs::write(dir.join("about.txt"), &art.description);
+                        }
+                        if active() {
+                            self.add_image(
+                                &mut art.hero,
+                                hero.clone(),
+                                &string(&game, "header_image"),
+                            )
+                        }
                     }
                 }
             }
         }
+        if matched && active() {
+            self.add_image(
+                &mut art.hero,
+                hero,
+                &format!("https://lutris.net/games/banner/{key}.jpg"),
+            );
+        }
+        if active() && (art.hero.is_some() || art.cover.is_some() || art.icon.is_some()) {
+            let _ = fs::write(dir.join("partial"), []);
+        }
+        art
     }
-    if matched && active() {
-        add_image(
-            &mut art.hero,
-            hero,
-            &format!("https://lutris.net/games/banner/{key}.jpg"),
-        );
-    }
-    if active() && (art.hero.is_some() || art.cover.is_some() || art.icon.is_some()) {
-        let _ = fs::write(dir.join("partial"), []);
-    }
-    art
 }
 
 #[cfg(test)]
@@ -461,7 +488,9 @@ mod tests {
             );
         }
         assert!(lutris_match(&entries, "Rocket 3").is_none());
-        assert!(get("https://example.org/bad.jpg").is_none());
+        let client = Client::default();
+        assert!(client.get("https://example.org/bad.jpg").is_none());
+        assert!(client.session.get().is_none());
         let g = Game {
             name: "MoonQuest2-Win64-Shipping".into(),
             ..Default::default()
@@ -480,13 +509,14 @@ mod tests {
         init();
         let dir = std::env::temp_dir().join(format!("orbit-live-{}", std::process::id()));
         let mut ok = 0;
+        let client = Client::default();
         for name in ["Fortnite", "Minecraft", "Portal 2"] {
             let g = Game {
                 name: name.into(),
                 ..Default::default()
             };
             let folder = dir.join(name);
-            let art = enrich(&g, 1, &folder, || true);
+            let art = client.enrich(&g, 1, &folder, || true);
             println!(
                 "Lutris {name} cover={} icon={} banner={}",
                 art.cover.is_some(),
@@ -498,7 +528,7 @@ mod tests {
             }
             assert_eq!(cached(&folder).cover, art.cover);
         }
-        let steam = steam_search("Portal 2");
+        let steam = client.steam_search("Portal 2");
         println!("Steam catalog search for Portal 2 returned {steam:?}");
         if dir.is_dir() {
             fs::remove_dir_all(dir).unwrap()

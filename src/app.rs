@@ -1,3 +1,4 @@
+mod work;
 use crate::{
     draw::{Cache, R},
     editor::{Editor, Field},
@@ -89,7 +90,8 @@ pub enum Page {
 }
 enum Event {
     Scanned(usize, Vec<Game>, usize, bool),
-    Art(usize, String, Art),
+    Art(usize, usize, Art),
+    ArtworkError(usize, String),
     Finished(usize, Vec<String>),
 }
 
@@ -192,8 +194,15 @@ pub struct App {
     rx: mpsc::Receiver<Event>,
     generation: Arc<AtomicUsize>,
     sessions: HashMap<String, Session>,
-    keep: Option<String>,
+    scans: work::Worker,
+    downloads: work::Worker,
     file: PathBuf,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.generation.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 impl App {
@@ -248,7 +257,8 @@ impl App {
             rx,
             generation: Arc::default(),
             sessions: HashMap::new(),
-            keep: None,
+            scans: work::Worker::default(),
+            downloads: work::Worker::default(),
             file: library::home().join("library.tsv"),
         }
     }
@@ -261,41 +271,45 @@ impl App {
         }
     }
     pub fn scan(&mut self) {
+        let version = self.generation.clone();
+        let id = version.fetch_add(1, Ordering::Relaxed) + 1;
+        let active = move || version.load(Ordering::Relaxed) == id;
         let cfg = self.cfg.clone();
         let tx = self.tx.clone();
-        let version = self.generation.clone();
+        let hwnd = self.hwnd as usize;
+        let send = move |event| {
+            if tx.send(event).is_ok() && hwnd != 0 {
+                unsafe {
+                    PostMessageW(hwnd as HWND, WAKE, 0, 0);
+                }
+            }
+        };
         self.excluded = Arc::default();
         let excluded = self.excluded.clone();
         self.misses.clear();
         self.report_misses();
-        let id = version.fetch_add(1, Ordering::Relaxed) + 1;
-        let hwnd = self.hwnd as usize;
-        self.keep = self.games.get(self.selected).map(|g| g.key.clone());
         self.busy = true;
         self.online = false;
-        thread::spawn(move || {
-            let send = |event| {
-                if tx.send(event).is_ok() {
-                    unsafe {
-                        PostMessageW(hwnd as HWND, WAKE, 0, 0);
-                    }
-                }
+        let downloads = self.downloads.clone();
+        let result = self.scans.submit(move || {
+            let Some((mut games, missing)) = library::scan_while(&cfg, &active) else {
+                return;
             };
-            let (mut games, missing) = library::scan(&cfg);
-            let active = || version.load(Ordering::Relaxed) == id;
+            let source = cfg.source;
+            drop(cfg);
             let mut tasks = Vec::new();
-            if cfg.source != 2 {
-                for game in &mut games {
+            if source != 2 {
+                for (index, game) in games.iter_mut().enumerate() {
                     if !active() {
                         return;
                     }
                     if game.record.hidden {
                         continue;
                     }
-                    let dir = store::cache_dir(game, cfg.source);
+                    let dir = store::cache_dir(game, source);
                     game.art = store::cached(&dir);
                     if !game.record.custom_art() && store::needs_lookup(&dir, &game.art) {
-                        tasks.push((game.clone(), dir))
+                        tasks.push((index, game.clone(), dir));
                     }
                 }
             }
@@ -306,34 +320,55 @@ impl App {
             if tasks.is_empty() {
                 return;
             }
-            unsafe {
-                let _ = windows::Win32::System::WinRT::RoInitialize(
-                    windows::Win32::System::WinRT::RO_INIT_MULTITHREADED,
-                );
-            }
-            let mut failed = vec![];
-            for (game, dir) in tasks {
+            let report = send.clone();
+            let result = downloads.submit(move || {
                 if !active() {
-                    break;
+                    return;
                 }
-                // A file picker can finish while this game is waiting on a provider.
-                let allowed = || active() && !excluded.lock().unwrap().contains(&game.key);
-                if !allowed() {
-                    continue;
+                use windows::Win32::System::WinRT::*;
+                let initialized = unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.is_ok();
+                let client = store::Client::default();
+                let mut failed = vec![];
+                let mut requested = false;
+                for (index, game, dir) in tasks {
+                    if !active() {
+                        break;
+                    }
+                    let allowed = || active() && !excluded.lock().unwrap().contains(&game.key);
+                    if !allowed() {
+                        continue;
+                    }
+                    if requested {
+                        thread::sleep(Duration::from_millis(400));
+                        if !allowed() {
+                            continue;
+                        }
+                    }
+                    requested = true;
+                    let art = client.enrich(&game, source, &dir, allowed);
+                    if !allowed() {
+                        continue;
+                    }
+                    if art.hero.is_none() && art.cover.is_none() && art.icon.is_none() {
+                        failed.push(game.key);
+                    }
+                    send(Event::Art(id, index, art));
                 }
-                let art = store::enrich(&game, cfg.source, &dir, allowed);
-                if !allowed() {
-                    continue;
+                if initialized {
+                    unsafe { RoUninitialize() }
                 }
-                if art.hero.is_none() && art.cover.is_none() && art.icon.is_none() {
-                    failed.push(game.key.clone());
+                if active() {
+                    send(Event::Finished(id, failed))
                 }
-                send(Event::Art(id, game.key, art));
-                thread::sleep(Duration::from_millis(400));
+            });
+            if let Err(error) = result {
+                report(Event::ArtworkError(id, error.to_string()));
             }
-            send(Event::Finished(id, failed));
-            unsafe { windows::Win32::System::WinRT::RoUninitialize() }
         });
+        if let Err(error) = result {
+            self.busy = false;
+            self.notify(format!("Could not start folder scan • {error}"));
+        }
     }
     pub fn events(&mut self) {
         let generation = self.generation.load(Ordering::Relaxed);
@@ -345,20 +380,20 @@ impl App {
                     for g in &mut games {
                         g.record = self.cfg.records.get(&g.key).cloned().unwrap_or_default()
                     }
-                    if self.editor.is_some() || self.menu.is_some() || self.custom_art {
-                        self.keep = self.games.get(self.selected).map(|g| g.key.clone());
-                        if !games.iter().any(|g| Some(&g.key) == self.keep.as_ref()) {
-                            self.editor = None;
-                            self.menu = None;
-                            self.custom_art = false;
-                        }
+                    // Preserve the current selection, including changes made
+                    // while the background scan was running.
+                    let selected = self
+                        .games
+                        .get(self.selected)
+                        .and_then(|old| games.iter().position(|g| g.key == old.key));
+                    if selected.is_none() {
+                        self.editor = None;
+                        self.menu = None;
+                        self.custom_art = false;
+                        self.grid_focus = false;
                     }
                     self.games = games;
-                    self.selected = self
-                        .games
-                        .iter()
-                        .position(|g| Some(&g.key) == self.keep.as_ref())
-                        .unwrap_or(0);
+                    self.selected = selected.unwrap_or(0);
                     self.lift.clear();
                     self.tilt.clear();
                     self.cache.reset();
@@ -367,14 +402,19 @@ impl App {
                         self.notify(format!("{missing} game folder(s) unavailable"))
                     }
                 }
-                Event::Art(id, key, art) if id == generation => {
+                Event::Art(id, index, art) if id == generation => {
+                    // Sorting and filtering change order[], never the generation's games[].
                     if let Some(g) = self
                         .games
-                        .iter_mut()
-                        .find(|g| g.key == key && !g.record.custom_art())
+                        .get_mut(index)
+                        .filter(|g| !g.record.custom_art() && !g.record.hidden)
                     {
                         g.art = art;
                     }
+                }
+                Event::ArtworkError(id, error) if id == generation => {
+                    self.online = false;
+                    self.notify(format!("Could not start artwork download • {error}"));
                 }
                 Event::Finished(id, failed) if id == generation => {
                     self.online = false;
@@ -423,7 +463,8 @@ impl App {
         self.order = (0..self.games.len())
             .filter(|&i| {
                 let g = &self.games[i];
-                !g.record.hidden && g.display().to_lowercase().contains(&search)
+                !g.record.hidden
+                    && (search.is_empty() || g.display().to_lowercase().contains(&search))
             })
             .collect();
         self.order.sort_by_cached_key(|&i| {
@@ -1123,6 +1164,52 @@ mod tests {
     use super::*;
     use std::ptr::null_mut;
     #[test]
+    fn rescan_keeps_live_selection_and_ignores_stale_downloads() {
+        let mut app = App::new(null_mut(), Config::default());
+        app.page = Page::Library;
+        let game = |name: &str| Game {
+            name: name.into(),
+            key: name.into(),
+            ..Default::default()
+        };
+        app.games = vec![game("A"), game("B")];
+        app.reorder();
+        app.generation.store(1, Ordering::Relaxed);
+        app.focus(1, false);
+        app.grid_focus = true;
+        app.tx
+            .send(Event::Scanned(
+                1,
+                vec![game("B"), game("C"), game("A")],
+                0,
+                true,
+            ))
+            .unwrap();
+        for (generation, name) in [(1, "current.png"), (0, "late.png")] {
+            app.tx
+                .send(Event::Art(
+                    generation,
+                    0,
+                    Art {
+                        hero: Some(name.into()),
+                        ..Default::default()
+                    },
+                ))
+                .unwrap();
+        }
+        app.events();
+        assert_eq!(app.games[app.selected].key, "B");
+        assert!(app.grid_focus);
+        assert_eq!(app.games[0].art.hero, Some("current.png".into()));
+        assert_eq!(app.order, [2, 0, 1]);
+        app.tx
+            .send(Event::Scanned(1, vec![game("A")], 0, false))
+            .unwrap();
+        app.events();
+        assert!(!app.grid_focus);
+    }
+
+    #[test]
     fn preserves_edits_preferences_and_history() {
         let file = std::env::temp_dir().join(format!("orbit-edit-{}.tsv", std::process::id()));
         std::fs::write(
@@ -1276,13 +1363,14 @@ mod tests {
             assert!(app.excluded.lock().unwrap().contains("only"));
             assert!(app.message.is_none());
             let dir = std::env::temp_dir().join("orbit-unused-test-cache");
-            let art = store::enrich(&g, 0, &dir, || panic!("artwork worker should not start"));
+            let art = store::Client::default()
+                .enrich(&g, 0, &dir, || panic!("artwork worker should not start"));
             assert!(art.hero.is_none());
             app.games.push(g);
             app.tx
                 .send(Event::Art(
                     0,
-                    "only".into(),
+                    0,
                     Art {
                         icon: Some("late.png".into()),
                         ..Default::default()

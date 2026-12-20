@@ -143,11 +143,18 @@ impl Image {
 }
 #[derive(Default)]
 pub struct Cache {
+    #[cfg(test)]
+    pub loads: usize,
     clock: u64,
     entries: HashMap<(PathBuf, i32), (u64, Option<Image>)>,
     pub scene: Option<Image>,
 }
 impl Cache {
+    // Bound the decoded pixel buffers as well as the number of keys (which
+    // includes failed lookups). A zoomed-out grid can show over 200 covers.
+    const MAX_ENTRIES: usize = 384;
+    const MAX_BYTES: usize = 48 * 1024 * 1024;
+
     pub fn reset(&mut self) {
         self.entries.clear();
         self.scene = None
@@ -163,21 +170,33 @@ impl Cache {
                 (src.1 as f32 * s).round().max(1.) as i32,
                 (src.2 as f32 * s).round().max(1.) as i32,
             );
-            self.make_room();
+            self.make_room(Some(&tiny));
             self.entries.insert(key.clone(), (self.clock, Some(tiny)));
         }
-        self.entries.get(&key)?.1.as_ref()
+        self.clock += 1;
+        let item = self.entries.get_mut(&key)?;
+        item.0 = self.clock;
+        item.1.as_ref()
     }
-    fn make_room(&mut self) {
-        if self.entries.len() >= 80 {
-            if let Some(k) = self
+    fn make_room(&mut self, incoming: Option<&Image>) {
+        let bytes = |img: Option<&Image>| img.map_or(0, |i| i.1 as usize * i.2 as usize * 4);
+        let mut total = bytes(incoming)
+            + self
+                .entries
+                .values()
+                .map(|v| bytes(v.1.as_ref()))
+                .sum::<usize>();
+        while self.entries.len() >= Self::MAX_ENTRIES || total > Self::MAX_BYTES {
+            let Some(k) = self
                 .entries
                 .iter()
                 .min_by_key(|(_, v)| v.0)
                 .map(|(k, _)| k.clone())
-            {
-                self.entries.remove(&k);
-            }
+            else {
+                break;
+            };
+            let (_, removed) = self.entries.remove(&k).unwrap();
+            total -= bytes(removed.as_ref());
         }
     }
     pub fn get(&mut self, path: Option<&Path>, limit: i32) -> Option<&Image> {
@@ -186,12 +205,16 @@ impl Cache {
         if !self.entries.contains_key(&key) {
             // Keep one decoded hero. A broken banner must not evict the cover
             // we fall back to, or the next paint would reload both from disk.
+            #[cfg(test)]
+            {
+                self.loads += 1;
+            }
             let image = Image::load(&key.0, limit);
             if limit > 500 && image.is_some() {
                 self.entries
                     .retain(|(_, n), (_, img)| *n <= 500 || img.is_none());
             }
-            self.make_room();
+            self.make_room(image.as_ref());
             self.entries.insert(key.clone(), (self.clock, image));
         }
         let item = self.entries.get_mut(&key)?;
@@ -260,6 +283,15 @@ impl Drop for Canvas {
     }
 }
 impl Canvas {
+    pub fn grid_image_limit(&self, height: i32) -> i32 {
+        // Include the full hover enlargement. Keep the same size while tilting.
+        if (height + 10) as f32 * self.scale <= 216. {
+            216
+        } else {
+            432
+        }
+    }
+
     pub fn new(w: i32, h: i32, scale: f32) -> Self {
         let mut g = null_mut();
         unsafe {
@@ -632,5 +664,33 @@ impl Canvas {
             Gdi::RestoreDC(dc, state);
             GdipReleaseDC(self.g, dc);
         }
+    }
+}
+
+#[cfg(test)]
+mod cache_tests {
+    use super::*;
+
+    #[test]
+    fn cache_evicts_oldest_by_bytes_and_bounds_failed_entries() {
+        let _engine = Engine::start();
+        let mut cache = Cache::default();
+        for n in 0..65 {
+            let image = Image::blank(384, 512); // 0.75 MiB
+            cache.make_room(Some(&image));
+            cache
+                .entries
+                .insert((n.to_string().into(), 432), (n, Some(image)));
+        }
+        assert_eq!(cache.entries.len(), 64);
+        assert!(!cache.entries.contains_key(&("0".into(), 432)));
+        for n in 0..Cache::MAX_ENTRIES {
+            cache.make_room(None);
+            cache
+                .entries
+                .insert((format!("missing-{n}").into(), 72), (100 + n as u64, None));
+        }
+        assert_eq!(cache.entries.len(), Cache::MAX_ENTRIES);
+        assert!(cache.entries.values().all(|v| v.1.is_none()));
     }
 }

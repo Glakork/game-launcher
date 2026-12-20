@@ -71,6 +71,10 @@ Opening a game from Grid brings its details up from below in 185 ms. Back lowers
 
 Orbit schedules animation frames at the window’s monitor refresh rate (30–240 Hz). On older Windows builds it can fall back to a timed message wait. It only repaints moving covers during hover. Once motion stops, Orbit releases the transition buffers and stops requesting animation frames.
 
+Grid and List draw the rows in view with a small margin for animation. The artwork cache keeps up to 48 MiB of decoded pixels and 384 entries, including missing images. Other memory, such as the window buffers and temporary image decoders, falls outside that budget. Minimizing Orbit clears the image cache.
+
+Folder scans and online artwork run on separate workers. Each keeps only the latest pending request and exits when idle. Rescanning cancels outdated work between file and network operations. An HTTPS request already in progress can finish, but its result cannot update a newer library view.
+
 ## Build and test
 
 Use stable Rust for `x86_64-pc-windows-msvc`, the Visual Studio C++ build tools, and the Windows SDK. The SDK resource compiler embeds the generated icon.
@@ -83,6 +87,16 @@ cargo build --release --locked
 ```
 
 The binary is `target\release\orbit-launcher.exe`. To render visual checks at 100%, 125% and 150% Windows scaling, run `cargo test --bin orbit-launcher previews -- --ignored`. To check live artwork access using public sample titles, run `cargo test --bin orbit-launcher live_artwork -- --ignored --nocapture`. The previews stay under `target` and use sample play history. To test the native window and a temporary game in isolation, close Orbit and run `cargo test --release --test desktop -- --ignored --nocapture` on a Windows desktop.
+
+### Performance checks
+
+Run the following test by itself on Windows so other tests do not affect the process counters.
+
+```powershell
+cargo test --release --locked --bin orbit-launcher -- backend_profile --ignored --nocapture --test-threads=1
+```
+
+The test creates a temporary library, measures median scan, save and artwork repaint times over seven warm runs, then checks image reuse and Windows resource counts across 120 navigation cycles and five 4K grid rebuilds. Compare timings on the same system and drive. The desktop test above separately reports idle CPU time and working set.
 
 ## Releases
 

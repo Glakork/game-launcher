@@ -79,7 +79,8 @@ fn cpu_time(process: &std::process::Child) -> u64 {
             &mut u,
         );
         assert_ne!(ok, 0);
-        k.dwLowDateTime as u64 + u.dwLowDateTime as u64
+        let ticks = |t: FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        ticks(k) + ticks(u)
     }
 }
 #[test]

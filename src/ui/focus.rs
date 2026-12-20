@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-const HERO_LIMIT: i32 = 1920;
+pub(super) const HERO_LIMIT: i32 = 1920;
 const MORE: &str = "\u{e712}";
 
 // A single set of bounds for pointer targets and artwork in both library modes.
